@@ -75,7 +75,7 @@ void CategorySidebarComponent::refreshCategories() {
             displayCategories.push_back(cat);
 
     categoryList.updateContent();
-    setSelectedCategory(selectedCategory);
+    showSelection();
     categoryList.repaint();
 }
 
@@ -96,6 +96,10 @@ void CategorySidebarComponent::paintListBoxItem(int rowNumber, juce::Graphics& g
         g.setColour(t.getSelectionColour());
         g.fillRoundedRectangle(row, 5.0f);
         g.setColour(t.getHighlightColour());
+        g.fillRoundedRectangle(row.withWidth(3.0f).reduced(0.0f, 5.0f), 1.5f);
+    } else if (searching && rowNumber == rowOf(selectedCategory)) {
+        // La categoría a la que se vuelve al borrar la búsqueda.
+        g.setColour(t.getHighlightColour().withAlpha(0.45f));
         g.fillRoundedRectangle(row.withWidth(3.0f).reduced(0.0f, 5.0f), 1.5f);
     }
 
@@ -130,6 +134,8 @@ void CategorySidebarComponent::paintListBoxItem(int rowNumber, juce::Graphics& g
 }
 
 juce::String CategorySidebarComponent::getTooltipForRow(int row) {
+    if (searching && row > 0 && row == rowOf(selectedCategory))
+        return TRANS("tip_category_after_search");
     const auto* cat = categoryAt(row);
     return cat != nullptr && cat->isSystem() ? TRANS("tip_system_category") : juce::String();
 }
@@ -191,9 +197,12 @@ void CategorySidebarComponent::returnKeyPressed(int lastRowSelected) {
 }
 
 void CategorySidebarComponent::selectCategory(const juce::String& name) {
-    selectedCategory = name;
+    selectCategory(name, true);
+}
+
+void CategorySidebarComponent::selectCategory(const juce::String& name, bool chosen) {
     setSelectedCategory(name);
-    if (onCategorySelected) onCategorySelected(name);
+    if (onCategorySelected) onCategorySelected(selectedCategory, chosen);
 }
 
 void CategorySidebarComponent::createNewCategory() {
@@ -218,7 +227,7 @@ void CategorySidebarComponent::renameCategory(const juce::String& oldName) {
             juce::String newName = library.forceUpperCase(w->getTextEditorContents("name"));
             if (newName.isNotEmpty() && newName != oldName && library.renameCategory(oldName, newName)) {
                 // Si era la categoría a la vista, la biblioteca sigue mostrándola.
-                if (selectedCategory == oldName) selectCategory(newName);
+                if (selectedCategory == oldName) selectCategory(newName, false);
                 else refreshCategories();
             }
         }
@@ -236,7 +245,7 @@ void CategorySidebarComponent::confirmDeleteCategory(const juce::String& name) {
             if (answer != 1 || safeThis == nullptr || !safeThis->library.deleteCategory(name)) return;
             // Se vuelve a filtrar: sus pistas pudieron quedar sin categoría.
             safeThis->selectCategory(safeThis->selectedCategory == name ? juce::String("All Categories")
-                                                                        : safeThis->selectedCategory);
+                                                                        : safeThis->selectedCategory, false);
         }));
 }
 
@@ -332,19 +341,27 @@ void CategorySidebarComponent::paintOverChildren(juce::Graphics& g) {
 
 void CategorySidebarComponent::setSelectedCategory(const juce::String& categoryName) {
     selectedCategory = categoryName.isEmpty() ? juce::String("All Categories") : categoryName;
+    showSelection();
+}
 
+void CategorySidebarComponent::setSearching(bool shouldShowSearch) {
+    if (searching == shouldShowSearch) return;
+    searching = shouldShowSearch;
+    showSelection();
+    categoryList.repaint();
+}
+
+int CategorySidebarComponent::rowOf(const juce::String& name) const {
+    if (name == "All Categories") return 0;
+    if (name == "Uncategorized") return 1;
+    for (int i = 0; i < (int) displayCategories.size(); ++i)
+        if (juce::String(displayCategories[(size_t) i].name) == name) return i + 2;
+    return -1;
+}
+
+void CategorySidebarComponent::showSelection() {
     // Sin desplazar la lista: esto también corre cada vez que la biblioteca se refresca.
-    if (selectedCategory == "All Categories") {
-        categoryList.selectRow(0, true);
-    } else if (selectedCategory == "Uncategorized") {
-        categoryList.selectRow(1, true);
-    } else {
-        for (int i = 0; i < (int) displayCategories.size(); ++i) {
-            if (juce::String(displayCategories[(size_t) i].name) == selectedCategory) {
-                categoryList.selectRow(i + 2, true);
-                return;
-            }
-        }
-        categoryList.deselectAllRows();  // oculta por el filtro de categorías
-    }
+    const int row = searching ? 0 : rowOf(selectedCategory);
+    if (row >= 0) categoryList.selectRow(row, true);
+    else categoryList.deselectAllRows();  // oculta por el filtro de categorías
 }

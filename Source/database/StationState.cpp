@@ -77,6 +77,21 @@ namespace {
                     bindText(s, 2, slot);
                 });
         }
+
+        ok = ok && exec(db, "DELETE FROM ad_pietajes;") && exec(db, "DELETE FROM pietajes;");
+        for (const auto& name : plan.pietajes)
+            if (!name.empty())
+                ok = ok && exec(db, "INSERT OR IGNORE INTO pietajes (name) VALUES (?1);", [&](sqlite3_stmt* s) { bindText(s, 1, name); });
+        for (const auto& entry : plan.pietajeByTrack) {
+            const int trackId = entry.first;
+            const std::string name = entry.second;
+            ok = ok && exec(db, "INSERT INTO ad_pietajes (track_id, pietaje) SELECT ?1, ?2 "
+                                "WHERE EXISTS (SELECT 1 FROM tracks WHERE id = ?1) "
+                                "AND EXISTS (SELECT 1 FROM pietajes WHERE name = ?2);", [&](sqlite3_stmt* s) {
+                sqlite3_bind_int(s, 1, trackId);
+                bindText(s, 2, name);
+            });
+        }
         return ok && writeSetting(db, "ads.autoSchedule", plan.autoSchedule ? "1" : "0");
     }
 
@@ -130,6 +145,10 @@ void Database::createStationTables() {
             "number INTEGER NOT NULL CHECK (number BETWEEN 0 AND 99), "
             "slot TEXT NOT NULL, PRIMARY KEY (number, slot));");
     execute("CREATE TABLE IF NOT EXISTS ad_breaks_done (break_key TEXT PRIMARY KEY);");
+    execute("CREATE TABLE IF NOT EXISTS pietajes (name TEXT PRIMARY KEY);");
+    execute("CREATE TABLE IF NOT EXISTS ad_pietajes ("
+            "track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE, "
+            "pietaje TEXT NOT NULL REFERENCES pietajes(name) ON UPDATE CASCADE ON DELETE CASCADE);");
     execute("CREATE TABLE IF NOT EXISTS queue ("
             "position INTEGER PRIMARY KEY, "
             "track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE, "
@@ -201,6 +220,9 @@ Database::AdPlan Database::loadAdPlan() {
     each("SELECT number, slot FROM ad_slots ORDER BY number, slot;", {},
          [&plan](sqlite3_stmt* s) { plan.slotsByNumber[sqlite3_column_int(s, 0)].push_back(columnText(s, 1)); });
     plan.autoSchedule = getSetting("ads.autoSchedule") == "1";
+    each("SELECT name FROM pietajes ORDER BY name;", {}, [&plan](sqlite3_stmt* s) { plan.pietajes.push_back(columnText(s, 0)); });
+    each("SELECT track_id, pietaje FROM ad_pietajes;", {},
+         [&plan](sqlite3_stmt* s) { plan.pietajeByTrack[sqlite3_column_int(s, 0)] = columnText(s, 1); });
     return plan;
 }
 

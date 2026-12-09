@@ -66,5 +66,19 @@ private:
 
     void editCueNumber(int row);
 
+    // Pietajes (columna 5, doble clic, o clic derecho > Pietaje). Las identificaciones no llevan.
+    std::vector<int> selectedSpotIds(int clickedRow) const;
+    static juce::PopupMenu createPietajeMenu(const juce::StringArray& names, const juce::String& current, bool mixed);
+    void showPietajeMenu(const std::vector<int>& spotIds);
+    void handlePietajeChoice(int result, const std::vector<int>& spotIds, const juce::StringArray& names);
+    void askNewPietaje(const std::vector<int>& spotIds);
+    void askRenamePietaje(const juce::String& name);
+    void confirmDeletePietaje(const juce::String& name);
+    // El pietaje que comparten esas cuñas; mixed si no es el mismo para todas.
+    juce::String commonPietaje(const std::vector<int>& spotIds, bool& mixed) const;
+
+    static constexpr int pietajeNone = 6000, pietajeNew = 6001, pietajeAssign = 6100,
+                         pietajeRename = 6300, pietajeDelete = 6500, pietajeMax = 200;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(AdsListView)
 };

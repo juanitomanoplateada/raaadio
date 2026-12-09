@@ -83,6 +83,7 @@ MainComponent::MainComponent(MainComponentOptions opts)
 
     recordingManager.initialise(audioEngine.getFormatManager());
     audioEngine.getMixer().addOutputTap(&recordingManager);
+    spotLog = std::make_unique<SpotLog>(adsManager, recordingManager);
 
     // Emisión: botonera, registro por hora, transmisión, protección contra silencio, pauta
     // automática y respaldos. Los ajustes viven en la base de datos.
@@ -98,6 +99,7 @@ MainComponent::MainComponent(MainComponentOptions opts)
     cartPlayer->onCartPlayed = [this](const TrackInfo& track) {
         if (track.id != -1) library.incrementPlayCount(track.id);
         historyManager.addEntry(track, TRANS("tab_cartwall"));
+        if (spotLog != nullptr) spotLog->trackAired(track);
     };
     audioEngine.getMixer().setCartSource(cartPlayer.get());
 
@@ -129,9 +131,11 @@ MainComponent::MainComponent(MainComponentOptions opts)
     
     d1.onTrackLog = [this](const TrackInfo& track) {
         historyManager.addEntry(track, "Deck A");
+        if (spotLog != nullptr) spotLog->trackAired(track);
     };
     d2.onTrackLog = [this](const TrackInfo& track) {
         historyManager.addEntry(track, "Deck B");
+        if (spotLog != nullptr) spotLog->trackAired(track);
     };
 
     juce::Logger::writeToLog("Step 2.3: Creating UI Components...");
@@ -286,6 +290,7 @@ MainComponent::~MainComponent() {
     playlistStore = nullptr;  // guarda la cola por última vez
     stationConfig->removeChangeListener(this);
     nowPlaying = nullptr;  // antes que los decks, la cola y el historial que observa
+    spotLog = nullptr;     // reintenta los documentos de pietajes que no se pudieron escribir
     if (keyWindow != nullptr) keyWindow->removeKeyListener(&cartKeys);
 
     // Primero se cierra el audio; después se sueltan los que reciben la salida al aire.

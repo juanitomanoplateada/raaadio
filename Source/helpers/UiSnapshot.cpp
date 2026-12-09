@@ -342,6 +342,13 @@ void UiSnapshotRunner::populateDemoState()
     for (auto slot : { "06:00", "07:30", "12:00", "18:00" }) main->adsManager.addSchedule(1, slot);
     for (auto slot : { "07:30", "13:00" }) main->adsManager.addSchedule(2, slot);
     main->adsManager.addSchedule(3, "12:00");
+    // Pietajes: dos con cliente y una cuña sin asignar.
+    const auto hardware = juce::String::fromUTF8("Ferretería El Martillo");
+    const auto pharmacy = juce::String::fromUTF8("Droguería La Salud");
+    main->adsManager.addPietaje(hardware);
+    main->adsManager.addPietaje(pharmacy);
+    main->adsManager.setPietaje({ ad1.id }, hardware);
+    main->adsManager.setPietaje({ ad2.id }, pharmacy);
 
     // Botonera: tres cortinillas cortas (con audio real para que se puedan cargar).
     const Demo jingles[] = {
@@ -604,6 +611,21 @@ juce::Component* UiSnapshotRunner::createView()
             for (auto* child : libraryView->getChildren())
                 if (auto* box = dynamic_cast<juce::TextEditor*>(child))
                     box->setText("Burbujas de amor", true);
+        return main.get();
+    }
+
+    // Se buscaba desde BOLERO: resultados de varias categorías, con su columna y la franja
+    // "Buscando en todas las categorías"; BOLERO queda marcada para volver a ella.
+    if (view == "library-search")
+    {
+        if (auto* libraryView = findFirstChild<LibraryView>(main.get()))
+        {
+            if (auto* sidebar = findFirstChild<CategorySidebarComponent>(libraryView))
+                sidebar->selectCategory("BOLERO");
+            for (auto* child : libraryView->getChildren())
+                if (auto* box = dynamic_cast<juce::TextEditor*>(child))
+                    box->setText("san", true);
+        }
         return main.get();
     }
 

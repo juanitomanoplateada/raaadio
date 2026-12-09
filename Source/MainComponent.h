@@ -14,6 +14,7 @@
 #include "ui/StatusBar.h"
 #include "ui/DragScroll.h"
 #include "audio/RecordingManager.h"
+#include "library/SpotLog.h"
 #include "audio/AirLogRecorder.h"
 #include "audio/CartPlayer.h"
 #include "autodj/DeadAirGuard.h"
@@ -76,6 +77,7 @@ private:
     std::unique_ptr<StatusBar> statusBar;
 
     RecordingManager recordingManager;
+    std::unique_ptr<SpotLog> spotLog;  // pietajes: las cuñas que suenan mientras REC graba
     ApiServer apiServer;
 
     // Servicios de emisión. Se crean en el constructor, con la biblioteca ya abierta, y se

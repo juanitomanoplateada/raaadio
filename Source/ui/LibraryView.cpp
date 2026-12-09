@@ -7,7 +7,7 @@
 #include "../helpers/ThemeManager.h"
 #include "../helpers/UiStyle.h"
 
-enum Columns { colTitle = 1, colArtist, colLength };
+enum Columns { colTitle = 1, colArtist, colLength, colCategory };
 
 LibraryView::LibraryView(MusicLibrary& lib)
     : library(lib), categorySidebar(lib)
@@ -31,19 +31,25 @@ LibraryView::LibraryView(MusicLibrary& lib)
         b->onClick = [this] { if (onSearchOnline) onSearchOnline(searchBox.getText().trim()); };
 
     searchBox.setIndents(34, 0);
+    searchBox.setBorder({ 1, 1, 1, 30 });  // a la derecha, la X
     searchBox.setJustification(juce::Justification::centredLeft);
     searchBox.setFont(UiStyle::ui(14.5f));
-    searchBox.onTextChange = [this] {
-        if (searchBox.getText().isNotEmpty()) {
-            currentCategoryFilter = "";
-            categorySidebar.setSelectedCategory("");
-        }
-        refresh();
-    };
-    searchBox.onEscapeKey = [this] { searchBox.clear(); refresh(); };
+    searchBox.onTextChange = [this] { refresh(); };
+    searchBox.onEscapeKey = [this] { clearSearch(); };
 
-    categorySidebar.onCategorySelected = [this](const juce::String& category) {
+    addChildComponent(clearSearchButton);  // después del buscador: queda encima
+    UiStyle::setVariant(clearSearchButton, "ghost");
+    UiStyle::setIcon(clearSearchButton, "close");
+    clearSearchButton.getProperties().set("radius", 12.0f);
+    // Pulsarla no le quita el foco al buscador: se sigue escribiendo ahí.
+    clearSearchButton.setWantsKeyboardFocus(false);
+    clearSearchButton.setMouseClickGrabsKeyboardFocus(false);
+    clearSearchButton.onClick = [this] { clearSearch(); };
+
+    categorySidebar.onCategorySelected = [this](const juce::String& category, bool chosen) {
         currentCategoryFilter = category;
+        // Elegir una categoría la muestra completa, no mezclada con lo que se buscaba.
+        if (chosen) searchBox.clear();
         refresh();
     };
 
@@ -52,6 +58,9 @@ LibraryView::LibraryView(MusicLibrary& lib)
     table.getHeader().addColumn("", colTitle, 200, 80, -1, juce::TableHeaderComponent::notSortable);
     table.getHeader().addColumn("", colArtist, 150, 60, -1, juce::TableHeaderComponent::notSortable);
     table.getHeader().addColumn("", colLength, 80, 70, 90, juce::TableHeaderComponent::notResizableOrSortable);
+    // Solo mientras se busca: de qué categoría es cada resultado.
+    table.getHeader().addColumn("", colCategory, 110, 60, -1, juce::TableHeaderComponent::notSortable, 2);
+    table.getHeader().setColumnVisible(colCategory, false);
     table.setMultipleSelectionEnabled(true);
 
     lookAndFeelChanged();
@@ -73,6 +82,19 @@ void LibraryView::paint(juce::Graphics& g) {
     g.setFont(UiStyle::ui(13.0f));
     g.drawText(juce::String((int) cachedTracks.size()) + " " + TRANS("tracks_count"), countArea,
                juce::Justification::centredRight, false);
+
+    if (!searchScopeArea.isEmpty()) {
+        const auto strip = searchScopeArea.toFloat();
+        g.setColour(t.getHighlightColour().withAlpha(0.10f));
+        g.fillRoundedRectangle(strip, UiStyle::controlRadius);
+        const auto ink = t.getHighlightColour().interpolatedWith(t.getPrimaryTextColour(), 0.25f);
+        auto content = strip.reduced(10.0f, 0.0f);
+        UiStyle::drawIcon(g, "search", content.removeFromLeft(14.0f).withSizeKeepingCentre(13.0f, 13.0f), ink);
+        content.removeFromLeft(8.0f);
+        g.setColour(ink);
+        g.setFont(UiStyle::ui(13.0f));
+        g.drawText(TRANS("library_search_scope_all"), content, juce::Justification::centredLeft, true);
+    }
 }
 
 void LibraryView::paintOverChildren(juce::Graphics& g) {
@@ -103,8 +125,14 @@ void LibraryView::resized() {
     onlineButton.setBounds(toolbar.removeFromRight(UiStyle::controlHeight));
     toolbar.removeFromRight(4);
     searchBox.setBounds(toolbar);
+    clearSearchButton.setBounds(toolbar.removeFromRight(30).withSizeKeepingCentre(24, 24));
 
     area.removeFromTop(UiStyle::gap);
+    searchScopeArea = {};
+    if (showingSearch) {
+        searchScopeArea = area.removeFromTop(26);
+        area.removeFromTop(6);
+    }
     table.setBounds(area);
 
     // Debajo del aviso "Sin resultados" (ver paintOverChildren).
@@ -114,14 +142,18 @@ void LibraryView::resized() {
 
     const int lengthWidth = 80;
     const int flexible = juce::jmax(120, table.getWidth() - lengthWidth - table.getViewport()->getScrollBarThickness());
-    table.getHeader().setColumnWidth(colTitle, (int) (flexible * 0.58f));
-    table.getHeader().setColumnWidth(colArtist, flexible - (int) (flexible * 0.58f));
+    const int categoryWidth = showingSearch ? (int) (flexible * 0.26f) : 0;
+    const int titleWidth = (int) ((flexible - categoryWidth) * 0.58f);
+    table.getHeader().setColumnWidth(colTitle, titleWidth);
+    table.getHeader().setColumnWidth(colArtist, flexible - categoryWidth - titleWidth);
+    if (showingSearch) table.getHeader().setColumnWidth(colCategory, categoryWidth);
     table.getHeader().setColumnWidth(colLength, lengthWidth);
 }
 
 void LibraryView::lookAndFeelChanged() {
     auto& t = ThemeManager::getInstance();
     searchBox.setTextToShowWhenEmpty(TRANS("search_placeholder"), t.getMutedTextColour());
+    clearSearchButton.setTooltip(TRANS("tip_clear_search"));
     refreshButton.setTooltip(TRANS("btn_refresh"));
     onlineButton.setTooltip(TRANS("tip_online_search"));
     onlineEmptyButton.setTooltip(TRANS("tip_online_search"));
@@ -129,20 +161,42 @@ void LibraryView::lookAndFeelChanged() {
     table.getHeader().setColumnName(colTitle, TRANS("header_title"));
     table.getHeader().setColumnName(colArtist, TRANS("header_artist"));
     table.getHeader().setColumnName(colLength, TRANS("header_length"));
+    table.getHeader().setColumnName(colCategory, TRANS("header_category"));
     table.setColour(juce::ListBox::backgroundColourId, t.getPanelBackgroundColour());
 
+    if (showingSearch) refresh();  // los nombres de las categorías del sistema van traducidos
     table.repaint();
     categorySidebar.sendLookAndFeelChange();
     repaint();
 }
 
+bool LibraryView::isSearching() const {
+    return searchBox.getText().trim().isNotEmpty();
+}
+
+void LibraryView::clearSearch() {
+    searchBox.clear();  // clear() no avisa por onTextChange
+    refresh();
+    if (searchBox.isShowing()) searchBox.grabKeyboardFocus();
+}
+
 void LibraryView::refresh() {
-    cachedTracks = library.search(searchBox.getText(), currentCategoryFilter);
+    // Con texto, en toda la biblioteca; la categoría elegida queda para cuando se borre.
+    const auto query = searchBox.getText().trim();
+    const bool searching = query.isNotEmpty();
+    cachedTracks = library.search(query, searching ? juce::String() : currentCategoryFilter);
+
+    categoriesByTrack.clear();
+    categoryNames.clear();
+    if (searching)
+        for (const auto& c : library.getCategories())
+            categoryNames.emplace_back(c.id, MusicLibrary::getDisplayName(c));
+
+    updateSearchLayout();
     table.updateContent();
     categorySidebar.refreshCategories();
 
     // Lo que no está en la biblioteca, a un clic de buscarlo en internet.
-    const auto query = searchBox.getText().trim();
     onlineEmptyButton.setVisible(cachedTracks.empty() && query.isNotEmpty());
     if (onlineEmptyButton.isVisible()) {
         const auto shown = query.length() > 40 ? query.substring(0, 38).trimEnd() + "..." : query;
@@ -150,6 +204,29 @@ void LibraryView::refresh() {
         resized();
     }
     repaint();
+}
+
+void LibraryView::updateSearchLayout() {
+    clearSearchButton.setVisible(searchBox.getText().isNotEmpty());
+    const bool searching = isSearching();
+    categorySidebar.setSearching(searching);
+    if (searching == showingSearch) return;
+
+    // La franja "Buscando en todas las categorías" y la columna de categoría.
+    showingSearch = searching;
+    table.getHeader().setColumnVisible(colCategory, searching);
+    resized();
+    repaint();
+}
+
+juce::String LibraryView::categoriesOf(const TrackInfo& track) {
+    if (const auto found = categoriesByTrack.find(track.id); found != categoriesByTrack.end())
+        return found->second;
+    const auto ids = library.getTrackCategories(track.id);
+    juce::StringArray names;
+    for (const auto& [id, name] : categoryNames)
+        if (std::find(ids.begin(), ids.end(), id) != ids.end()) names.add(name);
+    return categoriesByTrack[track.id] = names.joinIntoString(", ");
 }
 
 void LibraryView::setDecks(Deck* dA, Deck* dB) { deckA = dA; deckB = dB; }
@@ -194,6 +271,11 @@ void LibraryView::paintCell(juce::Graphics& g, int rowNumber, int columnId, int 
         g.setColour(t.getSecondaryTextColour());
         g.setFont(UiStyle::mono(13.0f));
         g.drawText(UiStyle::formatTime(track.duration), area, juce::Justification::centredRight, false);
+    } else if (columnId == colCategory) {
+        const auto names = categoriesOf(track);
+        g.setColour(names.isEmpty() ? t.getMutedTextColour() : t.getSecondaryTextColour());
+        g.setFont(UiStyle::ui(13.0f));
+        g.drawText(names.isEmpty() ? TRANS("uncategorized") : names, area, juce::Justification::centredLeft, true);
     }
 }
 
@@ -317,7 +399,9 @@ void LibraryView::visibilityChanged() {
     if (isVisible()) refresh();
 }
 
-juce::String LibraryView::getCellTooltip(int rowNumber, int) {
+juce::String LibraryView::getCellTooltip(int rowNumber, int columnId) {
     if (rowNumber < 0 || rowNumber >= (int) cachedTracks.size()) return {};
-    return cachedTracks[(size_t) rowNumber].isPending() ? TRANS("tip_track_pending") : juce::String();
+    const auto& track = cachedTracks[(size_t) rowNumber];
+    if (columnId == colCategory && showingSearch) return categoriesOf(track);  // si no cabe completo
+    return track.isPending() ? TRANS("tip_track_pending") : juce::String();
 }

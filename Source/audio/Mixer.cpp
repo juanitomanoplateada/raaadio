@@ -100,7 +100,17 @@ void Mixer::setChannelVolume(int channel, float levelDb) {
 }
 
 void Mixer::setCrossfader(float value) {
-    xfade_target = value; 
+    xfade_target = value;
+}
+
+float Mixer::crossfaderGainA(float position) {
+    position = juce::jlimit(0.0f, 1.0f, position);
+    return position <= 0.5f ? 1.0f : std::sin((1.0f - position) * juce::MathConstants<float>::pi);
+}
+
+float Mixer::crossfaderGainB(float position) {
+    position = juce::jlimit(0.0f, 1.0f, position);
+    return position >= 0.5f ? 1.0f : std::sin(position * juce::MathConstants<float>::pi);
 }
 
 void Mixer::setTalkover(bool active) {
@@ -121,8 +131,10 @@ void Mixer::getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) 
     xfade.skip(numSamples); 
     float x = xfade.getCurrentValue(); 
     
-    float xfadeA = std::cos(x * juce::MathConstants<float>::halfPi);
-    float xfadeB = std::sin(x * juce::MathConstants<float>::halfPi);
+    // Antes era de potencia constante (coseno/seno): en el centro dejaba cada deck en 0.707
+    // y todo salía al aire 3 dB por debajo de la sonoridad objetivo.
+    float xfadeA = crossfaderGainA(x);
+    float xfadeB = crossfaderGainB(x);
     
     gainA.setTargetValue(volA_target.load() * xfadeA);
     gainB.setTargetValue(volB_target.load() * xfadeB);

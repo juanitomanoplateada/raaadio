@@ -266,7 +266,14 @@ música requiere las licencias de comunicación pública del país.
   unos 20 MB por hora) con días de retención, como constancia ante el regulador.
 - Historial de emisión en la base (`play_log`), con hora, deck, título y artista de cada pista
   que salió al aire.
-- Grabadora del bus maestro en un hilo propio.
+- Grabadora REC del bus maestro en un hilo propio: un WAV por grabación en
+  `Recordings/AAAA/MM/DD`, con la cabecera al día cada 5 s (un cierre inesperado no lo deja
+  ilegible), una parte nueva si la tarjeta cambia de frecuencia y aviso si el disco falla o no
+  alcanza.
+- Pietajes: cada cuña lleva el cliente al que se le certifica (columna *Pietaje* en
+  Publicidad). Mientras REC graba, cada pietaje tiene su documento de Word junto al WAV
+  (`<grabación> - <pietaje>.docx`) con el contador de veces y el minuto de cada una en la
+  grabación.
 - Lo que suena (anterior, actual y siguientes) en JSON, por la [API local](#api-local) y, si se
   configura, enviado a la página web de la emisora.
 
@@ -756,7 +763,8 @@ RAAADIO.exe --ui-snapshot captura.png --size 1366x768 --theme dark --lang es --v
 `settings-broadcast`, `settings-broadcast-2` (la parte inferior de Emisión), `settings-language`,
 `settings-about`, `generator`, `generator-advanced`, `generator-done`, `generator-replace`,
 `track`, `import`, `review`, `review-library`, `artists`, `library-online` (una búsqueda sin
-resultados en la biblioteca), `online-search` (la búsqueda en internet con respuestas de ejemplo),
+resultados en la biblioteca), `library-search` (una búsqueda en todas las categorías hecha desde
+una), `online-search` (la búsqueda en internet con respuestas de ejemplo),
 `temporaries` (la pestaña de audios temporales), `temporaries-link` (con un enlace de Instagram
 bajándose) y `temporaries-empty` (la pestaña vacía).
 

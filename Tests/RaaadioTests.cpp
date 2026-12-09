@@ -38,6 +38,7 @@
 #include "../Source/audio/AudioEngine.h"
 #include "../Source/audio/AirLogRecorder.h"
 #include "../Source/audio/RecordingManager.h"
+#include "../Source/library/SpotLog.h"
 #include "../Source/audio/CartPlayer.h"
 #include "../Source/network/StreamEncoder.h"
 #include "../Source/network/Mp3Encoder.h"
@@ -745,6 +746,46 @@ public:
 
         deckB.setRouting(true, true);
         expect(logged, "al pasar al aire se registra la emisión");
+
+        beginTest("Con el crossfader en el centro, como arranca, la pista sale al aire completa");
+        {
+            // Fader en 0 dB: 0.5 de amplitud x 2 de normalización = 1.0 → RMS 0.707. La curva
+            // de potencia constante de antes dejaba el centro en 0.5 (3 dB menos).
+            mixer.setChannelVolume(1, 0.0f);
+            double mainRms = 0.0;
+            int blocks = 0;
+            for (int i = 0; i < 30; ++i)
+            {
+                deckB.waitUntilBuffered(1024, 1000);
+                mainOut.clear();
+                juce::AudioSourceChannelInfo mainInfo(&mainOut, 0, 512);
+                mixer.getNextAudioBlock(mainInfo);
+                if (i >= 10)  // después de la rampa del fader
+                {
+                    mainRms += mainOut.getRMSLevel(0, 0, 512);
+                    ++blocks;
+                }
+            }
+            expectWithinAbsoluteError(mainRms / blocks, 0.7071, 0.03);
+        }
+
+        beginTest("Crossfader: en el centro los dos decks completos; en un extremo, solo uno");
+        {
+            expectEquals(Mixer::crossfaderGainA(0.5f), 1.0f);
+            expectEquals(Mixer::crossfaderGainB(0.5f), 1.0f);
+            expectEquals(Mixer::crossfaderGainA(0.0f), 1.0f);
+            expectWithinAbsoluteError(Mixer::crossfaderGainB(0.0f), 0.0f, 1.0e-6f, "en A, B no suena");
+            expectWithinAbsoluteError(Mixer::crossfaderGainA(1.0f), 0.0f, 1.0e-6f, "en B, A no suena");
+            expectEquals(Mixer::crossfaderGainB(1.0f), 1.0f);
+            expectWithinAbsoluteError(Mixer::crossfaderGainA(0.75f), 0.7071f, 1.0e-3f, "a medio camino, -3 dB");
+
+            bool falls = true;
+            for (int step = 1; step <= 100; ++step)
+                falls = falls && Mixer::crossfaderGainA(step / 100.0f) <= Mixer::crossfaderGainA((step - 1) / 100.0f);
+            expect(falls, "A solo baja al ir hacia B");
+            expectEquals(Mixer::crossfaderGainA(-0.2f), 1.0f, "fuera del rango se toma el extremo");
+            expectWithinAbsoluteError(Mixer::crossfaderGainB(-0.2f), 0.0f, 1.0e-6f);
+        }
     }
 };
 
@@ -5002,7 +5043,7 @@ public:
             recorder.setRecordingsFolder(lab.root.getChildFile("Grabaciones"));
             recorder.prepare(44100.0);
 
-            expect(recorder.startRecording(true, false).isEmpty());
+            expect(recorder.startRecording().isEmpty());
             expect(recorder.getState() == RecordingManager::Recording);
             juce::AudioBuffer<float> block(2, 4410);
             for (int ch = 0; ch < 2; ++ch)
@@ -5078,6 +5119,305 @@ public:
             expectEquals(AirLogRecorder::deleteOlderThan(lab.root, 30, now), 1);
             expect(!old.exists() && recent.existsAsFile());
             expect(!old.getParentDirectory().exists(), "la carpeta del día vacía también se borra");
+        }
+    }
+};
+
+//==============================================================================
+// Grabación REC (cabecera al día, cambio de frecuencia, disco lento) y pietajes.
+class RecordingTests : public juce::UnitTest
+{
+public:
+    RecordingTests() : juce::UnitTest("Grabación REC y pietajes", "RAAADIO") {}
+
+    // Empuja seconds de audio en bloques de 10 ms, como el hilo de audio.
+    static void feed(RecordingManager& recorder, double seconds, double rate)
+    {
+        const int frames = (int) (rate / 100.0);
+        juce::AudioBuffer<float> block(2, frames);
+        for (int i = 0; i < frames; ++i)
+            for (int ch = 0; ch < 2; ++ch)
+                block.setSample(ch, i, tone(i / rate, 0.25f, 440.0));
+        for (int i = 0; i < (int) std::lround(seconds * 100.0); ++i) {
+            recorder.pushBlock(block, 0, frames);
+            if (i % 20 == 19) juce::Thread::sleep(1);
+        }
+    }
+
+    struct Recorder
+    {
+        explicit Recorder(const juce::File& folder)
+        {
+            formats.registerBasicFormats();
+            recorder.initialise(formats);
+            recorder.setRecordingsFolder(folder);
+            recorder.prepare(44100.0);
+        }
+
+        std::unique_ptr<juce::AudioFormatReader> open(const juce::File& file)
+        {
+            return std::unique_ptr<juce::AudioFormatReader>(formats.createReaderFor(file));
+        }
+
+        juce::AudioFormatManager formats;
+        RecordingManager recorder;
+    };
+
+    // Los textos de un documento de Word, en orden.
+    static juce::StringArray documentTexts(const juce::File& docx)
+    {
+        juce::StringArray texts;
+        juce::ZipFile zip(docx);
+        const auto* entry = zip.getEntry("word/document.xml");
+        if (entry == nullptr) return texts;
+        std::unique_ptr<juce::InputStream> in(zip.createStreamForEntry(*entry));
+        if (in == nullptr) return texts;
+        const auto xml = juce::XmlDocument::parse(in->readEntireStreamAsString());
+        if (xml == nullptr) return texts;
+        std::function<void(const juce::XmlElement&)> collect = [&texts, &collect](const juce::XmlElement& element) {
+            if (element.hasTagName("w:t")) texts.add(element.getAllSubText());
+            for (auto* child : element.getChildIterator()) collect(*child);
+        };
+        collect(*xml);
+        return texts;
+    }
+
+    void runTest() override
+    {
+        beginTest("Mientras graba, la cabecera del WAV se mantiene al día: un cierre inesperado no deja el archivo vacío");
+        {
+            TempLab lab;
+            PersistenceManager::setLabRootOverride(lab.root);
+            Recorder r(lab.root.getChildFile("Recordings"));
+            r.recorder.setHeaderUpdateInterval(20);
+
+            expect(r.recorder.startRecording().isEmpty());
+            feed(r.recorder, 2.0, 44100.0);
+            juce::Thread::sleep(150);
+            feed(r.recorder, 0.1, 44100.0);  // esta escritura ya pasa el intervalo: actualiza la cabecera
+            juce::Thread::sleep(150);
+
+            {
+                auto reader = r.open(r.recorder.getLastRecording());  // como si la app se hubiera caído aquí
+                expect(reader != nullptr, "el WAV abre mientras se graba");
+                if (reader != nullptr)
+                    expect(reader->lengthInSamples >= 88200, "la cabecera ya cuenta lo grabado: " + juce::String(reader->lengthInSamples));
+            }
+
+            r.recorder.stopRecording();
+            if (auto reader = r.open(r.recorder.getLastRecording()); reader != nullptr)
+                expectEquals((int) reader->lengthInSamples, 88200 + 4410, "al guardar, el largo exacto");
+            else
+                expect(false, "el WAV guardado abre");
+        }
+
+        beginTest("Si la tarjeta cambia de frecuencia, la grabación sigue en otro archivo a la frecuencia nueva");
+        {
+            TempLab lab;
+            PersistenceManager::setLabRootOverride(lab.root);
+            Recorder r(lab.root.getChildFile("Recordings"));
+
+            expect(r.recorder.startRecording().isEmpty());
+            feed(r.recorder, 1.0, 44100.0);
+            r.recorder.prepare(48000.0);  // el audio se detiene y vuelve a 48 kHz
+            feed(r.recorder, 1.0, 48000.0);
+
+            const auto first = r.recorder.getLastRecording();
+            const auto position = r.recorder.getPosition();
+            expect(position.file == RecordingManager::partFile(first, 1), "lo que suena ahora va en la segunda parte");
+            expectWithinAbsoluteError(position.seconds, 1.0, 0.001);
+            expectEquals(r.recorder.getDurationString(), juce::String("00:00:02"), "el contador suma las dos partes");
+            r.recorder.stopRecording();
+
+            const auto files = r.recorder.getRecordingFiles();
+            expectEquals(files.size(), 2);
+            if (files.size() == 2) {
+                expectEquals(files[1].getFileName(), first.getFileNameWithoutExtension() + "_parte2.wav");
+                auto a = r.open(files[0]);
+                auto b = r.open(files[1]);
+                expect(a != nullptr && b != nullptr);
+                if (a != nullptr && b != nullptr) {
+                    expect(a->sampleRate == 44100.0 && a->lengthInSamples == 44100, "la primera parte, completa a 44.1 kHz");
+                    expect(b->sampleRate == 48000.0 && b->lengthInSamples == 48000, "la segunda, a 48 kHz: no suena acelerada");
+                }
+            }
+        }
+
+        beginTest("Si el disco no alcanza, lo que no cupo se cuenta y el contador muestra solo lo grabado");
+        {
+            TempLab lab;
+            PersistenceManager::setLabRootOverride(lab.root);
+            Recorder r(lab.root.getChildFile("Recordings"));
+
+            expect(r.recorder.startRecording().isEmpty());
+            const int frames = RecordingManager::fifoFrames + 44100;  // más de lo que cabe de una vez
+            juce::AudioBuffer<float> big(2, frames);
+            big.clear();
+            r.recorder.pushBlock(big, 0, frames);
+
+            const double recorded = r.recorder.getRecordedSeconds();
+            expect(r.recorder.getDroppedSeconds() >= 1.0, "se perdió al menos 1 s: " + juce::String(r.recorder.getDroppedSeconds()));
+            expectWithinAbsoluteError(recorded + r.recorder.getDroppedSeconds(), frames / 44100.0, 1.0e-6);
+            r.recorder.stopRecording();
+
+            if (auto reader = r.open(r.recorder.getLastRecording()); reader != nullptr)
+                expectEquals((int) reader->lengthInSamples, (int) std::lround(recorded * 44100.0), "el archivo tiene lo que dice el contador");
+            else
+                expect(false, "el WAV guardado abre");
+        }
+
+        beginTest("Si no se puede crear la carpeta, REC lo dice y no empieza");
+        {
+            TempLab lab;
+            PersistenceManager::setLabRootOverride(lab.root);
+            const auto blocker = lab.touch("ocupado");  // un archivo donde iría la carpeta
+            Recorder r(blocker.getChildFile("Recordings"));
+
+            const auto error = r.recorder.startRecording();
+            expect(error.contains("rec_error_folder"), error);
+            expect(r.recorder.getState() == RecordingManager::Idle);
+        }
+
+        beginTest("Pietajes: se crean, se renombran, se borran y quedan en la base de datos");
+        {
+            LibraryFixture fx;
+            const auto ad1 = fx.add("Library/AD1.wav", "CUNA 1");
+            const auto ad2 = fx.add("Library/AD2.wav", "CUNA 2");
+            const auto boyaca = juce::String::fromUTF8("Lotería de Boyacá");
+            const auto gobernacion = juce::String::fromUTF8("Gobernación");
+            const auto gobernacionBoyaca = juce::String::fromUTF8("Gobernación de Boyacá");
+            {
+                AdvertisingManager ads;
+                ads.initialise(fx.library);
+                expect(ads.addPietaje(juce::String::fromUTF8("  Lotería   de  Boyacá ")));
+                expect(!ads.addPietaje(juce::String::fromUTF8("LOTERÍA DE BOYACÁ")), "no se repite aunque cambien las mayúsculas");
+                expect(!ads.addPietaje("   "), "sin nombre no");
+                expect(ads.addPietaje(gobernacion));
+                expectEquals(ads.getPietajes().joinIntoString("|"), gobernacion + "|" + boyaca, "sin espacios de más y en orden");
+
+                ads.setPietaje({ ad1.id, ad2.id }, juce::String::fromUTF8("lotería de boyacá"));
+                expectEquals(ads.getPietaje(ad1.id), boyaca, "se guarda el nombre como está en la lista");
+                expectEquals(ads.countSpotsWithPietaje(boyaca), 2);
+                ads.setPietaje({ ad2.id }, gobernacion);
+                ads.setPietaje({ ad1.id }, "NO EXISTE");
+                expectEquals(ads.getPietaje(ad1.id), boyaca, "un pietaje que no existe no se asigna");
+
+                expect(!ads.renamePietaje(gobernacion, boyaca.toUpperCase()), "no se renombra a uno que ya existe");
+                expect(ads.renamePietaje(gobernacion, gobernacionBoyaca));
+                expectEquals(ads.getPietaje(ad2.id), gobernacionBoyaca, "sus cuñas siguen con él");
+            }
+            {
+                AdvertisingManager reopened;
+                reopened.initialise(fx.library);
+                expectEquals(reopened.getPietajes().size(), 2, "quedan en la base de datos");
+                expectEquals(reopened.getPietaje(ad1.id), boyaca);
+                expectEquals(reopened.getPietaje(ad2.id), gobernacionBoyaca);
+                reopened.removePietaje(gobernacionBoyaca);
+                expect(reopened.getPietaje(ad2.id).isEmpty(), "su cuña queda sin pietaje");
+                reopened.setPietaje({ ad1.id }, {});
+                expect(reopened.getPietaje(ad1.id).isEmpty());
+                expectEquals(reopened.getPietajes().joinIntoString("|"), boyaca, "quitarlo de una cuña no borra el pietaje");
+            }
+        }
+
+        beginTest("Documento de pietaje: el tiempo como en la planilla y un nombre con & o < no lo daña");
+        {
+            expectEquals(SpotLog::formatTime(45.9), juce::String("0:45"));
+            expectEquals(SpotLog::formatTime(1070.0), juce::String("17:50"));
+            expectEquals(SpotLog::formatTime(4510.0), juce::String("1:15:10"));
+            expectEquals(SpotLog::formatTime(9600.0), juce::String("2:40:00"));
+            expectEquals(SpotLog::formatTime(750.0, 2), juce::String("12:30 (pietaje_doc_part 2)"), "en el segundo archivo");
+
+            TempLab lab;
+            const auto file = lab.root.getChildFile("prueba.docx");
+            const auto name = juce::String::fromUTF8("Ferretería & <Cía> \"La 14\"");
+            const auto data = SpotLog::createDocument(name, juce::StringArray { "17:50", "1:15:10" });
+            expect(file.replaceWithData(data.getData(), data.getSize()));
+            juce::ZipFile zip(file);
+            expect(zip.getEntry("[Content_Types].xml") != nullptr && zip.getEntry("_rels/.rels") != nullptr,
+                   "lo que Word necesita para abrirlo");
+            expectEquals(documentTexts(file).joinIntoString("|"), name + "|#|pietaje_doc_time|1|17:50|2|1:15:10");
+        }
+
+        beginTest("Pietajes: cada pietaje tiene su documento de Word con el contador y el minuto en la grabación");
+        {
+            LibraryFixture fx;
+            const auto lottery = fx.add("Library/AD1.wav", "SORTEO");
+            const auto lotteryXmas = fx.add("Library/AD2.wav", "SORTEO NAVIDAD");
+            const auto governor = fx.add("Library/AD3.wav", "VACUNACION");
+            const auto loose = fx.add("Library/AD4.wav", "SIN CLIENTE");
+
+            AdvertisingManager ads;
+            ads.initialise(fx.library);
+            const auto boyaca = juce::String::fromUTF8("Lotería de Boyacá");
+            const auto gobernacion = juce::String::fromUTF8("Gobernación");
+            ads.addPietaje(boyaca);
+            ads.addPietaje(gobernacion);
+            ads.setPietaje({ lottery.id, lotteryXmas.id }, boyaca);
+            ads.setPietaje({ governor.id }, gobernacion);
+
+            Recorder r(fx.lab.root.getChildFile("Recordings"));
+            SpotLog log(ads, r.recorder);
+
+            log.trackAired(lottery);
+            expect(log.getEntries().empty() && log.getDocuments().isEmpty(), "sin grabar no se anota");
+
+            expect(r.recorder.startRecording().isEmpty());
+            const auto first = r.recorder.getLastRecording();
+            feed(r.recorder, 1.0, 44100.0);
+            log.trackAired(lottery);
+            feed(r.recorder, 2.0, 44100.0);
+            log.trackAired(governor);
+            log.trackAired(loose);          // sin pietaje: no se anota
+            r.recorder.pauseRecording();
+            log.trackAired(lottery);        // en pausa no cuenta
+            r.recorder.resumeRecording();
+            feed(r.recorder, 1.0, 44100.0);
+            log.trackAired(lotteryXmas);
+
+            expectEquals((int) log.getEntries().size(), 3);
+            const auto boyacaDoc = SpotLog::documentFor(first, boyaca);
+            const auto gobernacionDoc = SpotLog::documentFor(first, gobernacion);
+            expectEquals(boyacaDoc.getFileName(), first.getFileNameWithoutExtension() + " - " + boyaca + ".docx");
+            expect(boyacaDoc.existsAsFile() && gobernacionDoc.existsAsFile(), "se escriben en cuanto suena la cuña, no solo al guardar");
+            expectEquals(log.getDocuments().size(), 2, "uno por pietaje; las cuñas sin pietaje no tienen");
+            expectEquals(documentTexts(boyacaDoc).joinIntoString("|"), boyaca + "|#|pietaje_doc_time|1|0:01|2|0:04",
+                         "las dos cuñas de la lotería cuentan juntas y la pausa no corre el minuto");
+            expectEquals(documentTexts(gobernacionDoc).joinIntoString("|"), gobernacion + "|#|pietaje_doc_time|1|0:03",
+                         "la gobernación, en su propio documento");
+
+            // La tarjeta cambia de frecuencia: lo que sigue queda en _parte2.
+            r.recorder.prepare(48000.0);
+            feed(r.recorder, 0.5, 48000.0);
+            log.trackAired(governor);
+            r.recorder.stopRecording();
+            dispatchMessagesFor(50);  // el aviso de que se guardó
+            expectEquals(documentTexts(gobernacionDoc).joinIntoString("|"),
+                         gobernacion + "|#|pietaje_doc_time|1|0:03|2|0:00 (pietaje_doc_part 2)");
+            expectEquals(documentTexts(boyacaDoc).joinIntoString("|"), boyaca + "|#|pietaje_doc_time|1|0:01|2|0:04");
+
+            // Otra grabación: otros documentos y el contador empieza de nuevo.
+            expect(r.recorder.startRecording().isEmpty());
+            const auto second = r.recorder.getLastRecording();
+            expect(second != first);
+            feed(r.recorder, 0.5, 48000.0);
+            log.trackAired(governor);
+            const auto secondDoc = SpotLog::documentFor(second, gobernacion);
+            expectEquals(documentTexts(secondDoc).joinIntoString("|"), gobernacion + "|#|pietaje_doc_time|1|0:00");
+
+            // Si el documento está abierto en Word, al guardar la grabación la versión completa
+            // queda al lado con otro nombre.
+            {
+                juce::FileOutputStream openInWord(secondDoc);  // como Word: no deja reemplazarlo
+                feed(r.recorder, 2.0, 48000.0);
+                log.trackAired(governor);
+                r.recorder.stopRecording();
+                dispatchMessagesFor(50);
+            }
+            const auto saved = log.getDocuments();
+            expect(saved.size() == 1 && saved[0] != secondDoc && saved[0].existsAsFile(), "la versión completa no se pierde");
+            if (saved.size() == 1)
+                expectEquals(documentTexts(saved[0]).joinIntoString("|"), gobernacion + "|#|pietaje_doc_time|1|0:00|2|0:02");
         }
     }
 };
@@ -8116,6 +8456,119 @@ public:
             pumpMessagesUntil([] { return juce::Component::getCurrentlyModalComponent() == nullptr; }, 3000);
         }
 
+        beginTest("Buscador: la X lo vacía, busca en todas las categorías y elegir una categoría lo limpia");
+        {
+            ui::Screen screen("main");
+            auto& library = screen.library();
+            auto* view = ui::find<LibraryView>(screen.main());
+            auto* table = ui::find<juce::TableListBox>(*view);
+            auto* sidebar = ui::find<CategorySidebarComponent>(*view);
+            auto* list = sidebar != nullptr ? ui::find<juce::ListBox>(*sidebar) : nullptr;
+            juce::TextEditor* search = nullptr;
+            for (auto* child : view->getChildren())
+                if (auto* box = dynamic_cast<juce::TextEditor*>(child)) search = box;  // el de la barra es nieto
+            auto* clear = ui::button(*view, "tip_clear_search");
+            expect(table != nullptr && list != nullptr && search != nullptr && clear != nullptr);
+
+            if (table != nullptr && list != nullptr && search != nullptr && clear != nullptr)
+            {
+                // Filas de la barra: 0 = todas, 1 = sin categoría, luego las categorías en orden.
+                const auto categories = library.getCategories();
+                auto rowOf = [&categories](const juce::String& name) {
+                    for (size_t i = 0; i < categories.size(); ++i)
+                        if (juce::String(categories[i].name) == name) return (int) i + 2;
+                    return -1;
+                };
+                auto choose = [&](int row) {
+                    sidebar->listBoxItemClicked(row, ui::mouseAt(*list, { 5.0f, 5.0f }));
+                    dispatchMessagesFor(10);
+                };
+                auto categoryColumn = [table] {
+                    auto& header = table->getHeader();
+                    for (int i = 0; i < header.getNumColumns(true); ++i)
+                        if (header.getColumnName(header.getColumnIdOfIndex(i, true)) == TRANS("header_category"))
+                            return header.getColumnIdOfIndex(i, true);
+                    return 0;
+                };
+
+                const int bolero = rowOf("BOLERO");
+                expect(bolero > 1, "BOLERO está en la barra");
+                choose(bolero);
+                const int inBolero = (int) library.search("", "BOLERO").size();
+                expectEquals(table->getNumRows(), inBolero, "se ve la categoría elegida");
+                expect(!clear->isVisible(), "sin texto no hay X");
+                expectEquals(categoryColumn(), 0, "ni columna de categoría");
+
+                // Con BOLERO elegida, lo escrito se busca en toda la biblioteca.
+                const auto everywhere = library.search("san", "");
+                expect(everywhere.size() >= 2 && library.search("san", "BOLERO").empty(), "datos de la prueba");
+                ui::setText(*search, "san");
+                expect(view->isSearching());
+                expectEquals(table->getNumRows(), (int) everywhere.size(), "busca en todas las categorías");
+                expect(clear->isVisible(), "con texto aparece la X");
+                expectEquals(list->getSelectedRow(), 0, "la barra marca Todas las categorías");
+                expectEquals(sidebar->getSelectedCategory(), juce::String("BOLERO"), "y recuerda BOLERO");
+                expect(sidebar->getTooltipForRow(bolero).isNotEmpty(), "que dice que al borrar se vuelve a ella");
+                const int column = categoryColumn();
+                expect(column != 0, "aparece la columna de categoría");
+                juce::StringArray shown;
+                for (int row = 0; row < table->getNumRows(); ++row)
+                    shown.addIfNotAlreadyThere(view->getCellTooltip(row, column));
+                expect(shown.size() >= 2 && !shown.contains(juce::String()),
+                       "cada resultado dice su categoría, y son varias: " + shown.joinIntoString(" | "));
+                expect(ui::draws(*view), "con la franja y la columna");
+
+                // La X vacía el campo y vuelve a BOLERO.
+                expect(ui::click(*view, "tip_clear_search"));
+                expect(search->isEmpty(), "la X vacía el buscador");
+                expect(!clear->isVisible() && !view->isSearching(), "y se esconde");
+                expectEquals(table->getNumRows(), inBolero, "se vuelve a la categoría que estaba");
+                expectEquals(list->getSelectedRow(), bolero);
+                expectEquals(categoryColumn(), 0, "sin la columna");
+
+                // Esc hace lo mismo.
+                ui::setText(*search, "san");
+                ui::press(*search, juce::KeyPress(juce::KeyPress::escapeKey));
+                expect(search->isEmpty(), "Esc vacía el buscador");
+                expectEquals(table->getNumRows(), inBolero, "y también vuelve a la categoría");
+
+                // Elegir una categoría con algo escrito vacía el buscador y la muestra completa,
+                // aunque sea la que ya estaba marcada.
+                const int salsa = rowOf("SALSA");
+                ui::setText(*search, "san");
+                choose(salsa);
+                expect(search->isEmpty(), "elegir una categoría vacía el buscador");
+                expectEquals(table->getNumRows(), (int) library.search("", "SALSA").size(), "y la muestra completa");
+                expectEquals(list->getSelectedRow(), salsa);
+                expect(!clear->isVisible());
+                ui::setText(*search, "san");
+                choose(0);
+                expect(search->isEmpty(), "también Todas las categorías");
+                choose(salsa);
+
+                // Renombrar la categoría recordada no es elegir otra: la búsqueda sigue.
+                ui::setText(*search, "san");
+                sidebar->listBoxItemClicked(salsa, ui::mouseAt(*list, { 5.0f, 5.0f }, ui::rightButton));
+                expect(ui::chooseMenuItem("rename"));
+                expect(answerWithText("name", "salsa brava", 1), "renombrar");
+                expectEquals(search->getText(), juce::String("san"), "renombrar no vacía el buscador");
+                expectEquals(sidebar->getSelectedCategory(), juce::String("SALSA BRAVA"));
+                view->clearSearch();
+                expectEquals(table->getNumRows(), (int) library.search("", "SALSA BRAVA").size(),
+                             "al borrar se vuelve a la renombrada");
+
+                // La X deja el foco en el buscador (si Windows le da el foco a la ventana de pruebas).
+                ui::OnScreen onScreen(screen.main());
+                ui::setText(*search, "san");
+                table->grabKeyboardFocus();
+                if (table->hasKeyboardFocus(true))
+                {
+                    expect(ui::click(*view, "tip_clear_search"));
+                    expect(search->hasKeyboardFocus(true), "después de la X se sigue escribiendo en el buscador");
+                }
+            }
+        }
+
         beginTest("Categorías: filtrar, crear, renombrar, formato de carpeta, quitar y reordenar");
         {
             ui::Screen screen("main");
@@ -8314,6 +8767,75 @@ public:
             pumpMessagesUntil([] { return juce::Component::getCurrentlyModalComponent() == nullptr; }, 3000);
             expect(ui::click(*ads, "btn_refresh_list"));
             expect(ui::draws(*ads));
+        }
+
+        beginTest("Lista de cuñas: pietajes desde la columna y desde el menú de la fila");
+        {
+            ui::Screen screen("ads");
+            auto& adsManager = screen.runner->getAdsManager();
+            auto* ads = ui::find<AdsListView>(screen.main());
+            auto* table = ads != nullptr ? ui::find<juce::TableListBox>(*ads) : nullptr;
+            // Las identificaciones van primero; después, las cuñas.
+            const int firstSpot = (int) screen.library().getTracksWithRole(CategoryRole::StationIds).size();
+            expect(table != nullptr && table->getNumRows() >= firstSpot + 3);
+            if (table != nullptr && table->getNumRows() >= firstSpot + 3)
+            {
+                const auto doubleClick = ui::mouseAt(*table, { 10.0f, 10.0f }, {}, 2);
+                auto isName = [](const juce::String& name) { return [name](const juce::String& t) { return t == name; }; };
+                auto typeName = [this](const juce::String& name) {
+                    auto* alert = dynamic_cast<juce::AlertWindow*>(ui::waitForModal());
+                    expect(alert != nullptr && alert->getTextEditor("name") != nullptr, "pide el nombre");
+                    if (alert == nullptr || alert->getTextEditor("name") == nullptr) return;
+                    alert->getTextEditor("name")->setText(name);
+                    expect(answerModal(1));
+                };
+
+                // Doble clic en la columna Pietaje: uno nuevo para esa cuña.
+                table->selectRow(firstSpot + 2);
+                ads->cellDoubleClicked(firstSpot + 2, 5, doubleClick);
+                expect(ui::chooseMenuItem("pietaje_new"));
+                typeName("  Gobernacion   de Boyaca ");
+                expect(adsManager.getPietajes().contains("Gobernacion de Boyaca"), adsManager.getPietajes().joinIntoString("|"));
+                expectEquals(adsManager.countSpotsWithPietaje("Gobernacion de Boyaca"), 1);
+                expect(ui::draws(*ads));
+
+                // Clic derecho con tres cuñas seleccionadas: a las tres.
+                table->deselectAllRows();
+                table->selectRangeOfRows(firstSpot, firstSpot + 2);
+                ads->cellClicked(firstSpot, 2, ui::mouseAt(*table, { 10.0f, 10.0f }, ui::rightButton));
+                expect(ui::chooseSubmenuItem("menu_pietaje", isName("Gobernacion de Boyaca")));
+                expectEquals(adsManager.countSpotsWithPietaje("Gobernacion de Boyaca"), 3, "a todas las seleccionadas");
+
+                // Renombrar; a un nombre que ya existe, avisa y no cambia.
+                table->selectRow(firstSpot);
+                ads->cellDoubleClicked(firstSpot, 5, doubleClick);
+                expect(ui::chooseSubmenuItem("pietaje_rename", isName("Gobernacion de Boyaca")));
+                typeName("Gobernacion");
+                expectEquals(adsManager.countSpotsWithPietaje("Gobernacion"), 3, "sus cuñas siguen con él");
+                adsManager.addPietaje("Otro");
+                ads->cellDoubleClicked(firstSpot, 5, doubleClick);
+                expect(ui::chooseSubmenuItem("pietaje_rename", isName("Otro")));
+                typeName("GOBERNACION");
+                expect(answerModal(1), "el aviso de que ya existe");
+                expect(adsManager.getPietajes().contains("Otro"));
+
+                // Sin pietaje, y eliminar uno (con confirmación).
+                ads->cellDoubleClicked(firstSpot, 5, doubleClick);
+                expect(ui::chooseMenuItem("pietaje_none"));
+                expectEquals(adsManager.countSpotsWithPietaje("Gobernacion"), 2);
+                ads->cellDoubleClicked(firstSpot + 1, 5, doubleClick);
+                expect(ui::chooseSubmenuItem("pietaje_delete", isName("Gobernacion")));
+                expect(answerModal(1));
+                expect(!adsManager.getPietajes().contains("Gobernacion") && adsManager.countSpotsWithPietaje("Gobernacion") == 0);
+
+                // Las identificaciones no llevan pietaje: no abre nada.
+                ui::closeEverything();
+                ads->cellDoubleClicked(0, 5, doubleClick);
+                dispatchMessagesFor(50);
+                expect(!juce::PopupMenu::dismissAllActiveMenus(), "no se abrió ningún menú");
+                ui::closeEverything();
+                expect(ui::draws(*ads));
+            }
         }
 
         beginTest("Pauta: la automática, las franjas de un número y las tandas a mano");
@@ -8823,7 +9345,8 @@ public:
                                   "settings-library-2", "settings-broadcast", "settings-broadcast-2", "settings-language",
                                   "settings-about", "generator", "generator-advanced", "generator-done",
                                   "generator-replace", "track", "import", "review", "review-library", "artists",
-                                  "library-online", "online-search", "temporaries", "temporaries-link" })
+                                  "library-online", "library-search", "online-search", "temporaries",
+                                  "temporaries-link" })
         {
             juce::int64 size = 0;
             expect(render(view, "dark", "es", size), view);
@@ -8869,6 +9392,7 @@ static OnAirTests onAirTests;
 static AutoMixTests autoMixTests;
 static DeadAirTests deadAirTests;
 static AirLogTests airLogTests;
+static RecordingTests recordingTests;
 static CartwallTests cartwallTests;
 static StreamingTests streamingTests;
 static StationSettingsTests stationSettingsTests;

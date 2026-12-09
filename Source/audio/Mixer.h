@@ -16,8 +16,14 @@ public:
     void releaseResources() override;
     void getNextAudioBlock(const juce::AudioSourceChannelInfo& bufferToFill) override;
     
-    void setCrossfader(float value); 
-    void setChannelVolume(int channel, float levelDb); 
+    void setCrossfader(float value);
+    void setChannelVolume(int channel, float levelDb);
+
+    // Ganancia de cada deck según la posición del crossfader (0 = solo A, 1 = solo B). En el
+    // centro, donde arranca y donde se queda con AutoDJ, los dos suenan completos; al ir
+    // hacia un lado, el otro se apaga con una curva seno.
+    static float crossfaderGainA(float position);
+    static float crossfaderGainB(float position);
     
     float getRMS(int deckId, int channel) const;
     float getPeak(int deckId, int channel);

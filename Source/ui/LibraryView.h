@@ -23,6 +23,12 @@ public:
 
     void refresh();
 
+    // Con texto en el buscador se busca en toda la biblioteca, sin importar la categoría
+    // elegida; al borrarlo se vuelve a ella.
+    bool isSearching() const;
+    // Vacía el buscador (la X y Esc) y deja el foco en él.
+    void clearSearch();
+
     void setDecks(Deck* dA, Deck* dB);
     void setPlaylist(Playlist* p);
     void setCartPlayer(CartPlayer* player) { cartPlayer = player; }  // clic derecho: asignar a la botonera
@@ -46,10 +52,21 @@ private:
     juce::TextButton onlineButton;        // globo junto al buscador
     juce::TextButton onlineEmptyButton;   // "Buscar «...» en internet", si la biblioteca no la tiene
     juce::TextEditor searchBox;
+    juce::TextButton clearSearchButton;   // la X dentro del buscador, solo con texto
     juce::Rectangle<int> countArea;
+    juce::Rectangle<int> searchScopeArea; // "Buscando en todas las categorías"
 
-    juce::String currentCategoryFilter;
+    juce::String currentCategoryFilter;   // la elegida en la barra; se recuerda mientras se busca
     std::vector<TrackInfo> cachedTracks;
+    bool showingSearch = false;           // lo que muestran ahora la X, la franja y la columna
+
+    // Categorías de cada resultado de la búsqueda, en el orden de la barra (las del sistema
+    // primero). Se arman solo para las filas que se dibujan.
+    std::vector<std::pair<int, juce::String>> categoryNames;  // id → nombre visible
+    std::unordered_map<int, juce::String> categoriesByTrack;
+    juce::String categoriesOf(const TrackInfo& track);
+
+    void updateSearchLayout();
 
     Deck* deckA = nullptr;
     Deck* deckB = nullptr;

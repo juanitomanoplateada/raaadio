@@ -101,6 +101,17 @@ calidad de audio, pauta publicitaria, datos y organización del repositorio.
   o la rellena con música; en manual solo avisa.
 - **Pauta automática** (`AdScheduler`): inserta la tanda de cada franja 20 minutos antes,
   donde empieza más cerca de su hora, sin repetirla al reiniciar.
+- **Pietajes** (`SpotLog`, columna *Pietaje* en Publicidad): cada cuña se asigna al cliente al
+  que se le certifica (Lotería de Boyacá, Gobernación…); los pietajes se crean, renombran y
+  borran con doble clic en esa columna o con el clic derecho. Mientras REC graba, cada cuña
+  con pietaje que sale al aire (deck con AIR o botonera) se anota con el minuto exacto de la
+  grabación. Cada pietaje tiene su propio documento de Word junto al WAV
+  (`<grabación> - <pietaje>.docx`): el nombre del pietaje y la tabla **#** / **TIEMPO**, con el
+  contador acumulado y el tiempo (`17:50`, `1:15:10`; `(parte 2)` si la grabación siguió en
+  otro archivo). Las cuñas de un mismo pietaje cuentan juntas. Se reescribe con cada cuña, así
+  que un cierre inesperado no lo pierde; si está abierto en Word al guardar, la versión
+  completa queda al lado con otro nombre. En pausa no cuenta; las cuñas sin pietaje no se
+  anotan.
 - **Botonera** de 12 cartuchos con F1–F12, directo al aire (`CartPlayer`).
 - **Transmisión por internet** a Icecast y compatibles (Zeno.fm), sin BUTT: **MP3** con LAME
   (64–320 kbps, `libmp3lame.dll` aparte) u **Ogg Vorbis**, con reconexión (`StreamEncoder`).
@@ -150,6 +161,20 @@ calidad de audio, pauta publicitaria, datos y organización del repositorio.
 
 ### Cambiado
 
+- **Grabación REC más segura** (`RecordingManager`): la cabecera del WAV se actualiza cada 5 s,
+  así que un cierre inesperado ya no deja un archivo que los reproductores ven vacío. Si la
+  tarjeta cambia de frecuencia, la grabación sigue en `…_parte2.wav` en vez de quedar acelerada
+  o lenta. Si el disco falla (lleno, desconectado), se detiene sola, guarda lo grabado y avisa.
+  La reserva para un disco lento pasa de 3 a unos 11 s; si aun así se pierde audio, se avisa al
+  guardar y el contador muestra solo lo que quedó grabado. Los mensajes de error salen en el
+  idioma de la app.
+- **Buscador de la biblioteca**: lo escrito se busca siempre en toda la biblioteca, sin importar
+  la categoría elegida. Mientras tanto, una franja dice *Buscando en todas las categorías*, una
+  columna *Categoría* muestra de cuál es cada resultado y la barra marca *Todas las categorías*,
+  con una marca tenue en la que se estaba. La **X** dentro del campo (o Esc) vacía la búsqueda,
+  deja el foco en el campo y vuelve a esa categoría. Elegir una categoría vacía el buscador y la
+  muestra completa; renombrarla o quitarla no lo vacía. Antes, elegir una categoría con algo
+  escrito filtraba la búsqueda dentro de ella sin avisarlo.
 - **Fila de pestañas del panel derecho**: con la pestaña *Temporales* y el botón *Importar
   temporal*, si no cabe todo, primero los botones y después las pestañas cerradas quedan solo con
   su icono (el nombre sigue en la ayuda emergente); la pestaña abierta siempre muestra su nombre.
@@ -211,6 +236,10 @@ calidad de audio, pauta publicitaria, datos y organización del repositorio.
 
 ### Corregido
 
+- **Todo salía al aire 3 dB más bajo**: el crossfader arranca en el centro y AutoDJ no lo
+  mueve, pero su curva de potencia constante dejaba ahí cada deck en 0.707. Ahora en el
+  centro los dos suenan completos y, al ir hacia un lado, el otro se apaga con una curva
+  seno (`Mixer::crossfaderGainA/B`).
 - Al arrastrar una pista de la biblioteca (o de las cuñas o los temporales) a la cola, la rueda
   del mouse movía la biblioteca y no la cola: JUCE se la manda a la lista donde empezó el
   arrastre. Ahora se desplaza la lista que está bajo el puntero (`WheelRouter`), y la cola además

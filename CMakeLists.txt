@@ -191,6 +191,8 @@ target_sources(RAAADIO PRIVATE
     Source/library/HistoryManager.cpp
     Source/library/AdvertisingManager.h
     Source/library/AdvertisingManager.cpp
+    Source/library/SpotLog.h
+    Source/library/SpotLog.cpp
     Source/ui/AdsListView.h
     Source/ui/AdsListView.cpp
     Source/ui/ScheduleView.h
@@ -389,6 +391,7 @@ if(RAAADIO_BUILD_TESTS)
         Source/audio/Deck.cpp
         Source/audio/Mixer.cpp
         Source/audio/RecordingManager.cpp
+        Source/library/SpotLog.cpp
         Source/audio/TrackAnalyzer.cpp
         Source/library/TagReader.cpp
         Source/library/TrackNaming.cpp

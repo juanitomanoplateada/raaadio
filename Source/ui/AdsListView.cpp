@@ -24,6 +24,7 @@ AdsListView::AdsListView(MusicLibrary& lib, AdvertisingManager& ads)
     table.getHeader().addColumn(TRANS("header_cue"), 1, 64, 56, 80, juce::TableHeaderComponent::notResizableOrSortable);
     table.getHeader().addColumn(TRANS("header_title"), 2, 200, 100, -1, juce::TableHeaderComponent::notSortable);
     table.getHeader().addColumn(TRANS("header_artist"), 3, 150, 80, -1, juce::TableHeaderComponent::notSortable);
+    table.getHeader().addColumn(TRANS("header_pietaje"), 5, 140, 70, -1, juce::TableHeaderComponent::notSortable);
     table.getHeader().addColumn(TRANS("header_length"), 4, 72, 60, 90, juce::TableHeaderComponent::notResizableOrSortable);
     table.setMultipleSelectionEnabled(true);
 
@@ -130,10 +131,24 @@ void AdsListView::resized()
 
     table.setBounds(area);
 
+    // Sin barra horizontal: si no caben título, artista y pietaje, se oculta el artista (en
+    // las cuñas suele repetir el nombre del cliente) y siguen a la vista N.º, título,
+    // pietaje y duración. Al ensanchar el panel, vuelve.
+    auto& header = table.getHeader();
     const int fixed = 64 + 72 + table.getViewport()->getScrollBarThickness();
-    const int flexible = juce::jmax(120, table.getWidth() - fixed);
-    table.getHeader().setColumnWidth(2, (int) (flexible * 0.6f));
-    table.getHeader().setColumnWidth(3, flexible - (int) (flexible * 0.6f));
+    const int flexible = juce::jmax(170, table.getWidth() - fixed);
+    const bool showArtist = flexible >= 300;
+    header.setColumnVisible(3, showArtist);
+    if (showArtist) {
+        const int titleWidth = (int) (flexible * 0.44f), artistWidth = (int) (flexible * 0.28f);
+        header.setColumnWidth(2, titleWidth);
+        header.setColumnWidth(3, artistWidth);
+        header.setColumnWidth(5, flexible - titleWidth - artistWidth);
+    } else {
+        const int titleWidth = (int) (flexible * 0.58f);
+        header.setColumnWidth(2, titleWidth);
+        header.setColumnWidth(5, flexible - titleWidth);
+    }
 }
 
 void AdsListView::visibilityChanged()
@@ -199,15 +214,32 @@ void AdsListView::paintCell(juce::Graphics& g, int rowNumber, int columnId, int 
         g.setFont(UiStyle::mono(13.0f));
         g.drawText(UiStyle::formatTime(track.duration), area, juce::Justification::centredRight, false);
     }
+    else if (columnId == 5 && identificationIds.count(track.id) == 0) {
+        const auto pietaje = adsManager.getPietaje(track.id);
+        if (pietaje.isNotEmpty()) {
+            g.setColour(t.getPrimaryTextColour());
+            g.setFont(UiStyle::ui(14.0f));
+            g.drawText(pietaje, area, juce::Justification::centredLeft, true);
+        } else {
+            g.setColour(t.getMutedTextColour());
+            g.setFont(UiStyle::mono(13.0f));
+            g.drawText("--", area, juce::Justification::centredLeft, false);
+        }
+    }
 }
 
 void AdsListView::cellDoubleClicked(int rowNumber, int columnId, const juce::MouseEvent&)
 {
-    if (columnId == 1)  
+    if (columnId == 1)
     {
         editCueNumber(rowNumber);
     }
-    else  
+    else if (columnId == 5)
+    {
+        const auto spotIds = selectedSpotIds(rowNumber);
+        if (!spotIds.empty()) showPietajeMenu(spotIds);
+    }
+    else
     {
         if (rowNumber < cachedTracks.size()) {
             auto& track = cachedTracks[rowNumber];
@@ -270,6 +302,13 @@ void AdsListView::cellClicked(int rowNumber, int columnId, const juce::MouseEven
              
               
              m.addItem(2, TRANS("menu_edit_cue"));
+             const auto spotIds = selectedSpotIds(rowNumber);
+             const auto pietajeNames = adsManager.getPietajes();
+             if (!spotIds.empty()) {
+                 bool mixed = false;
+                 const auto current = commonPietaje(spotIds, mixed);
+                 m.addSubMenu(TRANS("menu_pietaje"), createPietajeMenu(pietajeNames, current, mixed));
+             }
              m.addSeparator();
              
               
@@ -295,8 +334,11 @@ void AdsListView::cellClicked(int rowNumber, int columnId, const juce::MouseEven
 
              m.addItem(4000, TRANS("menu_open_location"));
              
-             m.showMenuAsync(juce::PopupMenu::Options(), [this, selectedRows](int res) {
-                 if (res == 1 && selectedRows.size() == 1) {
+             m.showMenuAsync(juce::PopupMenu::Options(), [this, selectedRows, spotIds, pietajeNames](int res) {
+                 if (res >= pietajeNone && res < pietajeDelete + pietajeMax) {
+                     handlePietajeChoice(res, spotIds, pietajeNames);
+                 }
+                 else if (res == 1 && selectedRows.size() == 1) {
                      const int row = selectedRows[0];
                      if (row < (int) cachedTracks.size() && deckA != nullptr && deckB != nullptr)
                          OnAir::requestPlayNow(*deckA, *deckB, cachedTracks[(size_t) row]);
@@ -414,6 +456,140 @@ void AdsListView::editCueNumber(int row)
                 }
             }
         }
-        delete window; 
+        delete window;
     }));
+}
+
+//==============================================================================
+// Pietajes
+
+std::vector<int> AdsListView::selectedSpotIds(int clickedRow) const
+{
+    // Con varias filas seleccionadas, a todas; si se hizo clic fuera de la selección, solo a esa.
+    std::vector<int> rows;
+    if (clickedRow >= 0 && !table.isRowSelected(clickedRow)) {
+        rows.push_back(clickedRow);
+    } else {
+        const auto selected = table.getSelectedRows();
+        for (int i = 0; i < selected.size(); ++i) rows.push_back(selected[i]);
+    }
+
+    std::vector<int> ids;
+    for (const int row : rows)
+        if (row >= 0 && row < (int) cachedTracks.size() && identificationIds.count(cachedTracks[(size_t) row].id) == 0)
+            ids.push_back(cachedTracks[(size_t) row].id);
+    return ids;
+}
+
+juce::String AdsListView::commonPietaje(const std::vector<int>& spotIds, bool& mixed) const
+{
+    mixed = false;
+    if (spotIds.empty()) return {};
+    const auto first = adsManager.getPietaje(spotIds.front());
+    for (const int id : spotIds)
+        if (adsManager.getPietaje(id) != first) {
+            mixed = true;
+            return {};
+        }
+    return first;
+}
+
+juce::PopupMenu AdsListView::createPietajeMenu(const juce::StringArray& names, const juce::String& current, bool mixed)
+{
+    juce::PopupMenu menu;
+    for (int i = 0; i < juce::jmin(names.size(), (int) pietajeMax); ++i)
+        menu.addItem(pietajeAssign + i, names[i], true, !mixed && names[i] == current);
+    if (!names.isEmpty()) menu.addSeparator();
+    menu.addItem(pietajeNone, TRANS("pietaje_none"), true, !mixed && current.isEmpty());
+    menu.addItem(pietajeNew, TRANS("pietaje_new"));
+
+    if (!names.isEmpty()) {
+        juce::PopupMenu rename, remove;
+        for (int i = 0; i < juce::jmin(names.size(), (int) pietajeMax); ++i) {
+            rename.addItem(pietajeRename + i, names[i]);
+            remove.addItem(pietajeDelete + i, names[i]);
+        }
+        menu.addSeparator();
+        menu.addSubMenu(TRANS("pietaje_rename"), rename);
+        menu.addSubMenu(TRANS("pietaje_delete"), remove);
+    }
+    return menu;
+}
+
+void AdsListView::showPietajeMenu(const std::vector<int>& spotIds)
+{
+    bool mixed = false;
+    const auto current = commonPietaje(spotIds, mixed);
+    const auto names = adsManager.getPietajes();
+    juce::Component::SafePointer<AdsListView> safe(this);
+    createPietajeMenu(names, current, mixed).showMenuAsync(juce::PopupMenu::Options(), [safe, spotIds, names](int result) {
+        if (safe != nullptr) safe->handlePietajeChoice(result, spotIds, names);
+    });
+}
+
+void AdsListView::handlePietajeChoice(int result, const std::vector<int>& spotIds, const juce::StringArray& names)
+{
+    auto nameAt = [&names](int index) { return juce::isPositiveAndBelow(index, names.size()) ? names[index] : juce::String(); };
+
+    if (result == pietajeNone)
+        adsManager.setPietaje(spotIds, {});
+    else if (result == pietajeNew)
+        askNewPietaje(spotIds);
+    else if (result >= pietajeAssign && result < pietajeAssign + pietajeMax && nameAt(result - pietajeAssign).isNotEmpty())
+        adsManager.setPietaje(spotIds, nameAt(result - pietajeAssign));
+    else if (result >= pietajeRename && result < pietajeRename + pietajeMax && nameAt(result - pietajeRename).isNotEmpty())
+        askRenamePietaje(nameAt(result - pietajeRename));
+    else if (result >= pietajeDelete && result < pietajeDelete + pietajeMax && nameAt(result - pietajeDelete).isNotEmpty())
+        confirmDeletePietaje(nameAt(result - pietajeDelete));
+}
+
+void AdsListView::askNewPietaje(const std::vector<int>& spotIds)
+{
+    auto* window = new juce::AlertWindow(TRANS("pietaje_new_title"), TRANS("pietaje_new_msg"), juce::AlertWindow::QuestionIcon);
+    window->addTextEditor("name", {}, TRANS("pietaje_label_name"));
+    window->addButton(TRANS("ok"), 1, juce::KeyPress(juce::KeyPress::returnKey));
+    window->addButton(TRANS("cancel"), 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<AdsListView> safe(this);
+    window->enterModalState(true, juce::ModalCallbackFunction::create([safe, spotIds, window](int result) {
+        std::unique_ptr<juce::AlertWindow> owner(window);
+        if (result != 1 || safe == nullptr) return;
+        const auto name = AdvertisingManager::cleanPietajeName(window->getTextEditorContents("name"));
+        if (name.isEmpty()) return;
+        // Si ya existía con ese nombre, se asigna el que había.
+        safe->adsManager.addPietaje(name);
+        safe->adsManager.setPietaje(spotIds, name);
+    }));
+}
+
+void AdsListView::askRenamePietaje(const juce::String& name)
+{
+    auto* window = new juce::AlertWindow(TRANS("pietaje_rename_title"), TRANS("pietaje_rename_msg").replace("%1", name),
+                                         juce::AlertWindow::QuestionIcon);
+    window->addTextEditor("name", name, TRANS("pietaje_label_name"));
+    window->addButton(TRANS("ok"), 1, juce::KeyPress(juce::KeyPress::returnKey));
+    window->addButton(TRANS("cancel"), 0, juce::KeyPress(juce::KeyPress::escapeKey));
+
+    juce::Component::SafePointer<AdsListView> safe(this);
+    window->enterModalState(true, juce::ModalCallbackFunction::create([safe, name, window](int result) {
+        std::unique_ptr<juce::AlertWindow> owner(window);
+        if (result != 1 || safe == nullptr) return;
+        const auto newName = AdvertisingManager::cleanPietajeName(window->getTextEditorContents("name"));
+        if (newName.isEmpty() || newName == name) return;
+        if (!safe->adsManager.renamePietaje(name, newName))
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, TRANS("pietaje_rename_title"),
+                                                   TRANS("pietaje_exists"));
+    }));
+}
+
+void AdsListView::confirmDeletePietaje(const juce::String& name)
+{
+    const auto message = TRANS("pietaje_delete_msg").replace("%1", name)
+                                                     .replace("%2", juce::String(adsManager.countSpotsWithPietaje(name)));
+    juce::Component::SafePointer<AdsListView> safe(this);
+    juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon, TRANS("pietaje_delete_title"), message,
+                                       TRANS("pietaje_delete"), TRANS("cancel"), nullptr,
+                                       juce::ModalCallbackFunction::create([safe, name](int result) {
+                                           if (result == 1 && safe != nullptr) safe->adsManager.removePietaje(name);
+                                       }));
 }

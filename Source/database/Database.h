@@ -351,11 +351,14 @@ public:
     // externo de respaldo, aunque la emisora cambie de nombre o de disco.
     std::string getStationId();
 
-    // Pauta: el N.º de cuña de cada pista y las franjas "HH:MM" de cada número.
+    // Pauta: el N.º de cuña de cada pista y las franjas "HH:MM" de cada número. Pietajes: a
+    // quién se le certifica cada cuña (Lotería de Boyacá, Gobernación...).
     struct AdPlan {
         std::map<int, int> numberByTrack;
         std::map<int, std::vector<std::string>> slotsByNumber;
         bool autoSchedule = false;
+        std::vector<std::string> pietajes;           // nombres
+        std::map<int, std::string> pietajeByTrack;  // cuña → nombre del pietaje
     };
     AdPlan loadAdPlan();
     bool saveAdPlan(const AdPlan& plan);

@@ -2,6 +2,12 @@
 #include "../helpers/ThemeManager.h"
 #include "../helpers/UiStyle.h"
 
+// En reposo el contador vuelve a cero; la duración de la última grabación sigue en el manager
+// (la usan los pietajes al cerrar su reporte).
+static juce::String durationText(const RecordingManager& manager) {
+    return manager.getState() == RecordingManager::Idle ? juce::String("00:00:00") : manager.getDurationString();
+}
+
 RecordingPanel::RecordingPanel(RecordingManager& manager, AudioEngine& engine)
     : recordingManager(manager), audioEngine(engine)
 {
@@ -28,7 +34,7 @@ RecordingPanel::RecordingPanel(RecordingManager& manager, AudioEngine& engine)
              return;
         }
 
-        juce::String error = recordingManager.startRecording(d1, d2);
+        const auto error = recordingManager.startRecording();
         if (error.isNotEmpty())
             juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, TRANS("rec_error_title"), error);
     };
@@ -41,7 +47,14 @@ RecordingPanel::RecordingPanel(RecordingManager& manager, AudioEngine& engine)
         }
     };
 
-    saveButton.onClick = [this] { recordingManager.stopRecording(); };
+    saveButton.onClick = [this] {
+        recordingManager.stopRecording();
+        // El disco no alcanzó a escribir todo: la grabación tiene huecos.
+        const double lost = recordingManager.getDroppedSeconds();
+        if (lost >= 0.05)
+            juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, TRANS("rec_dropped_title"),
+                                                   TRANS("rec_dropped_msg").replace("%1", juce::String(lost, 1)));
+    };
     openFolderButton.onClick = [this] { recordingManager.openRecordingsFolder(); };
 
     recordingManager.addChangeListener(this);
@@ -110,12 +123,17 @@ void RecordingPanel::resized() {
 
 void RecordingPanel::timerCallback() {
     blinkState = !blinkState;
-    timeText = recordingManager.getDurationString();
+    timeText = durationText(recordingManager);
     repaint(timeArea);
 }
 
 void RecordingPanel::changeListenerCallback(juce::ChangeBroadcaster*) {
     updateButtons();
+
+    // Se detuvo sola (disco lleno o desconectado): lo grabado hasta ahí quedó guardado.
+    const auto error = recordingManager.takeStopError();
+    if (error.isNotEmpty())
+        juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, TRANS("rec_stopped_title"), error);
 }
 
 void RecordingPanel::updateButtons() {
@@ -133,6 +151,6 @@ void RecordingPanel::updateButtons() {
     pauseButton.setTooltip(paused ? TRANS("rec_btn_resume") : TRANS("rec_btn_pause"));
     saveButton.setButtonText(state == RecordingManager::Saving ? TRANS("rec_btn_saving") : TRANS("rec_btn_save"));
 
-    timeText = recordingManager.getDurationString();
+    timeText = durationText(recordingManager);
     repaint();
 }

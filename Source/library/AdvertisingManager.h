@@ -46,8 +46,28 @@ public:
     bool isAutoScheduleEnabled() const { return autoSchedule; }
     void setAutoScheduleEnabled(bool enabled);
 
+    // Pietajes: a quién se le certifica cada cuña (Lotería de Boyacá, Gobernación...). Cada
+    // cuña tiene uno o ninguno. Los nombres no se repiten (sin distinguir mayúsculas ni tildes).
+    juce::StringArray getPietajes() const;  // en orden alfabético
+    // Crea uno; false si el nombre queda vacío o ya existe.
+    bool addPietaje(const juce::String& name);
+    // Le cambia el nombre (también en sus cuñas); false si queda vacío o ya existe otro así.
+    bool renamePietaje(const juce::String& oldName, const juce::String& newName);
+    // Lo borra; sus cuñas quedan sin pietaje.
+    void removePietaje(const juce::String& name);
+    // Asigna el pietaje a esas cuñas; vacío las deja sin pietaje.
+    void setPietaje(const std::vector<int>& trackIds, const juce::String& name);
+    juce::String getPietaje(int trackId) const;  // vacío si no tiene
+    int countSpotsWithPietaje(const juce::String& name) const;
+    // Sin espacios al principio, al final ni repetidos.
+    static juce::String cleanPietajeName(const juce::String& name);
+
 private:
     MusicLibrary* library = nullptr;
+
+    juce::StringArray pietajes;
+    std::map<int, juce::String> trackToPietaje;
+    int findPietaje(const juce::String& name) const;  // índice, sin distinguir mayúsculas; -1 si no está
     
      
      

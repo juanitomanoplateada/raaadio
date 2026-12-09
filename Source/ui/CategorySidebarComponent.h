@@ -34,10 +34,20 @@ public:
     
     void paintOverChildren(juce::Graphics& g) override;  
 
-    std::function<void(const juce::String&)> onCategorySelected;
+    // La categoría a la vista cambió. chosen: la eligió el usuario (un clic, o la soltó al
+    // reordenar); si no, se renombró o se quitó y la biblioteca solo vuelve a filtrar.
+    std::function<void(const juce::String& category, bool chosen)> onCategorySelected;
 
     void refreshCategories();
     void setSelectedCategory(const juce::String& categoryName);
+    // Lo mismo que elegirla con un clic.
+    void selectCategory(const juce::String& name);
+    juce::String getSelectedCategory() const { return selectedCategory; }
+
+    // Mientras se busca en toda la biblioteca se marca "Todas las categorías" y la categoría
+    // elegida queda recordada (con una marca tenue), para volver a ella al borrar la búsqueda.
+    void setSearching(bool shouldShowSearch);
+    bool isSearching() const { return searching; }
 
 private:
     MusicLibrary& library;
@@ -51,13 +61,18 @@ private:
     std::vector<Category> displayCategories;
     int numSystemCategories = 0;       // van primero en allCategories
     juce::String selectedCategory;     // nombre guardado, "All Categories" o "Uncategorized"
+    bool searching = false;
     int insertionIndex = -1;
 
     // Fila 0 = todas, 1 = sin categoría, 2... = displayCategories; nullptr en las dos primeras.
     const Category* categoryAt(int row) const;
+    // Fila de la categoría con ese nombre; -1 si el filtro de categorías la oculta.
+    int rowOf(const juce::String& name) const;
+    // Marca en la lista la categoría elegida, o "Todas las categorías" mientras se busca.
+    void showSelection();
     // Fila donde se suelta una categoría arrastrada: nunca por encima de las del sistema.
     int dropRowFor(const SourceDetails& dragSourceDetails);
-    void selectCategory(const juce::String& name);
+    void selectCategory(const juce::String& name, bool chosen);
 
     void createNewCategory();
     void renameCategory(const juce::String& oldName);
