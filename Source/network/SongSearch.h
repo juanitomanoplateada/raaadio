@@ -22,6 +22,7 @@ struct Track {
     int duration = 0;           // segundos
     int year = 0;               // solo en el detalle
     int rank = 0;               // popularidad en Deezer
+    int position = 0;           // en un álbum o una playlist (1, 2...); 0 si es suelta
     bool explicitLyrics = false;
 };
 
@@ -43,6 +44,8 @@ juce::String deezerTrackUrl(juce::int64 id);
 // Resultados de la búsqueda. error: el mensaje del servicio si respondió con error (p. ej.,
 // "Quota limit exceeded").
 std::vector<Track> parseDeezerSearch(const juce::String& json, juce::String& error);
+// Una canción de una respuesta de Deezer (búsqueda, álbum o playlist). false si no lo es.
+bool readDeezerTrack(const juce::var& item, Track& track);
 // El detalle de una canción completa lo que la búsqueda no trae: año e invitados.
 bool parseDeezerTrack(const juce::String& json, Track& track);
 
@@ -76,6 +79,21 @@ constexpr double possibleMatch = 0.55; // "Parecida"; menos, "Dudosa" (otro int�
 constexpr double otherSong = 0.25;     // menos: otra canción, no se muestra
 // Pone el puntaje a cada video, quita las otras canciones y los ordena de más a menos parecido.
 void rank(const Track& track, std::vector<Video>& videos);
+
+// Los videos de una canción, del más al menos parecido: primero YouTube Music (el audio
+// oficial de las disqueras) y, si allá no coincide, YouTube. ask hace cada pedido (music: es
+// de YouTube Music) y agrega lo que encontró; si no pudo, devuelve false y dice por qué en
+// error ("youtube_wait" si YouTube pidió esperar: entonces no se le pide más).
+using Ask = std::function<bool(const HttpTransport::Request& request, bool music, std::vector<Video>& videos,
+                               juce::String& error)>;
+std::vector<Video> findVideos(const Track& track, const juce::String& language, const Ask& ask, juce::String& error,
+                              int maxVideos = 8);
+
+// Para guardar una canción y su video (la fila de descargas sigue aunque se cierre el programa).
+juce::var toVar(const Track& track);
+Track trackFromVar(const juce::var& v);
+juce::var toVar(const Video& video);
+Video videoFromVar(const juce::var& v);
 
 // La canción que ya está en la biblioteca con ese artista y título (aunque se escriba distinto:
 // "Juan Luis Guerra 4.40", sin tildes...); id -1 si no está.

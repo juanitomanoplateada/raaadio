@@ -20,6 +20,7 @@
 #include "../Source/network/OnlineIdentifier.h"
 #include "../Source/network/SongSearch.h"
 #include "../Source/network/SongSearcher.h"
+#include "../Source/network/SongLists.h"
 #include "../Source/network/DownloadTools.h"
 #include "../Source/network/SongDownload.h"
 #include "../Source/network/SongDownloader.h"
@@ -91,6 +92,8 @@ namespace juce::detail { bool dispatchNextMessageOnSystemQueue(bool returnIfNoPe
 
 void installCrashReport();  // CrashReport.cpp: si las pruebas se caen, dice dónde
 #include <mutex>
+#include <map>
+#include <tuple>
 
 namespace
 {
@@ -3201,6 +3204,501 @@ public:
             juce::String processes;
             ProcessRunner::run({ "tasklist", "/NH" }, [&processes](const juce::String& l) { processes << l << "\n"; }, {});
             expect(!processes.containsIgnoreCase("yt-dlp.exe") && !processes.containsIgnoreCase("ffmpeg.exe"), "no queda nada corriendo");
+        }
+    }
+};
+
+//==============================================================================
+class SongListTests : public juce::UnitTest
+{
+public:
+    SongListTests() : juce::UnitTest("Álbumes y playlists en internet", "RAAADIO") {}
+
+    static juce::String deezerAlbum()
+    {
+        return juce::String::fromUTF8(R"json({"id": 55, "title": "Bachata Rosa", "artist": {"name": "Juan Luis Guerra 4.40"},
+            "cover_medium": "https://cdn-images.dzcdn.net/album/250x250.jpg", "record_type": "album", "nb_tracks": 3,
+            "release_date": "1990-12-11", "link": "https://www.deezer.com/album/55"})json");
+    }
+
+    static juce::String deezerTracks(const std::vector<std::tuple<int, const char*, int>>& rows, bool next)
+    {
+        juce::StringArray items;
+        for (const auto& [id, title, position] : rows)
+            items.add("{\"id\": " + juce::String(id) + ", \"title\": \"" + juce::String::fromUTF8(title) + "\", \"title_short\": \""
+                      + juce::String::fromUTF8(title) + "\", \"duration\": 214, \"track_position\": " + juce::String(position)
+                      + ", \"artist\": {\"name\": \"Juan Luis Guerra\"}}");
+        return "{\"data\": [" + items.joinIntoString(", ") + "], \"total\": 3"
+             + (next ? juce::String(", \"next\": \"https://api.deezer.com/album/55/tracks?index=2\"") : juce::String()) + "}";
+    }
+
+    // Lo que imprime yt-dlp con listArguments (comprobado con yt-dlp 2026.11.23).
+    static juce::String listLine(const char* id, const char* duration, const char* title, const char* channel,
+                                 const char* list, const char* count, int index)
+    {
+        return juce::String::fromUTF8((std::string("[raaadio-item] ") + id + "\t" + duration + "\t" + title + "\t" + channel + "\t"
+                                       + list + "\t" + count + "\t" + std::to_string(index)).c_str());
+    }
+
+    static Database::KeyRow ownedBurbujas()
+    {
+        return { 77, "juan luis guerra|burbujas de amor", "JUAN LUIS GUERRA", "BURBUJAS DE AMOR", 250.0 };
+    }
+
+    // Un yt-dlp de mentira que deja un MP3 distinto por video (o espera a que lo cancelen).
+    struct Downloads {
+        std::map<juce::String, juce::MemoryBlock> audio;
+        std::atomic<bool> block { false };
+        std::atomic<int> count { 0 };
+
+        SongDownloader::Runner runner()
+        {
+            return [this](const juce::StringArray& command, const ProcessRunner::LineCallback& onLine, const ProcessRunner::StopCheck& shouldStop) {
+                if (command.contains("-U")) return 0;
+                ++count;
+                if (block) {
+                    onLine("[raaadio]  10.0%");
+                    while (!shouldStop()) juce::Thread::sleep(5);
+                    return (int) ProcessRunner::stopped;
+                }
+                const auto id = command[command.size() - 1].fromLastOccurrenceOf("v=", false, false);
+                const auto it = audio.find(id);
+                if (it == audio.end()) {
+                    onLine("ERROR: [youtube] " + id + ": Video unavailable");
+                    return 1;
+                }
+                const auto file = juce::File(command[command.indexOf("-o") + 1]).getParentDirectory().getChildFile(id + ".mp3");
+                file.replaceWithData(it->second.getData(), it->second.getSize());
+                onLine("[raaadio] 100.0%");
+                onLine(file.getFullPathName());
+                return 0;
+            };
+        }
+    };
+
+    static SongSearch::Track song(juce::int64 id, const char* title)
+    {
+        SongSearch::Track t;
+        t.id = id;
+        t.artist = "Juan Luis Guerra";
+        t.title = t.titleShort = juce::String::fromUTF8(title);
+        t.album = "Bachata Rosa";
+        t.duration = 214;
+        return t;
+    }
+
+    void runTest() override
+    {
+        using K = SongLists::Link::Kind;
+
+        beginTest("Enlaces: álbumes y playlists de Deezer, YouTube y YouTube Music; Spotify y lo demás se reconocen");
+        {
+            auto link = SongLists::parseLink("https://www.deezer.com/es/album/302127?utm_source=x");
+            expect(link.kind == K::DeezerAlbum);
+            expectEquals(link.id, juce::String("302127"));
+            link = SongLists::parseLink("deezer.com/playlist/908622995");
+            expect(link.kind == K::DeezerPlaylist);
+            expectEquals(link.id, juce::String("908622995"));
+            expect(SongLists::parseLink("https://www.deezer.com/track/1857061907").kind == K::Other, "una canción no es una lista");
+            expect(SongLists::parseLink("https://deezer.page.link/AbCdEf").kind == K::DeezerShort);
+            expect(SongLists::parseLink("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M").kind == K::Spotify);
+
+            link = SongLists::parseLink("https://music.youtube.com/playlist?list=OLAK5uy_kTQq0xxYzAbCdEf&si=abc");
+            expect(link.kind == K::YouTubeList);
+            expectEquals(link.url, juce::String("https://www.youtube.com/playlist?list=OLAK5uy_kTQq0xxYzAbCdEf"));
+            link = SongLists::parseLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG&index=3");
+            expectEquals(link.url, juce::String("https://www.youtube.com/playlist?list=PLx0sYbCqOb8TBPRdmBHs5Iftvv9TPboYG"),
+                         "el video de donde se copió no importa");
+            link = SongLists::parseLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ");
+            expectEquals(link.url, juce::String("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ"),
+                         "un mix solo existe junto a su video");
+            link = SongLists::parseLink("https://music.youtube.com/browse/MPREb_4pL8gzRtw1p");
+            expect(link.kind == K::YouTubeList);
+            expectEquals(link.url, juce::String("https://music.youtube.com/browse/MPREb_4pL8gzRtw1p"));
+            expect(SongLists::parseLink("https://www.youtube.com/playlist?list=WL").kind == K::Other, "Ver más tarde pide la sesión");
+            expect(SongLists::parseLink("https://www.youtube.com/watch?v=dQw4w9WgXcQ").kind == K::Other, "un video suelto");
+            expect(SongLists::parseLink("https://www.ejemplo.com/album/1").kind == K::Other);
+
+            for (const auto* text : { "Juan Luis Guerra Burbujas de amor", "Mr.Kitty", "Dr. Dre", "" })
+                expect(SongLists::parseLink(juce::String::fromUTF8(text)).kind == K::None, juce::String::fromUTF8(text));
+        }
+
+        beginTest("Deezer: álbumes buscados, el álbum, una playlist y sus canciones por páginas");
+        {
+            juce::String error;
+            const auto albums = SongLists::parseDeezerAlbumSearch(juce::String::fromUTF8(R"json({"data": [
+                {"id": 55, "title": "Bachata Rosa", "record_type": "album", "nb_tracks": 10, "explicit_lyrics": false,
+                 "cover_medium": "https://x/250.jpg", "link": "https://www.deezer.com/album/55", "artist": {"name": "Juan Luis Guerra 4.40"}},
+                {"id": 0, "title": "Sin id"},
+                {"id": 56, "title": "Bendiciones", "record_type": "single", "nb_tracks": 1, "artist": {"name": "Juan Luis Guerra"}}],
+                "total": 3})json"), error);
+            expect(error.isEmpty(), error);
+            expectEquals((int) albums.size(), 2, "el que no tiene id se salta");
+            if (albums.size() == 2) {
+                expect(albums[0].id == 55 && albums[0].title == "Bachata Rosa" && albums[0].artist == "Juan Luis Guerra 4.40");
+                expect(albums[0].tracks == 10 && albums[0].recordType == "album" && albums[0].coverUrl == "https://x/250.jpg");
+                expectEquals(albums[1].recordType, juce::String("single"));
+            }
+            expect(SongLists::deezerAlbumSearchUrl("Juan Luis Guerra").startsWith("https://api.deezer.com/search/album?q=Juan"));
+
+            SongLists::Album album;
+            expect(SongLists::parseDeezerAlbum(deezerAlbum(), album, error));
+            expect(album.title == "Bachata Rosa" && album.year == 1990 && album.tracks == 3 && album.link.endsWith("/album/55"));
+            expect(!SongLists::parseDeezerAlbum(R"({"error": {"type": "DataException", "message": "no data", "code": 800}})", album, error));
+            expectEquals(error, juce::String("no data"));
+
+            SongLists::Playlist playlist;
+            expect(SongLists::parseDeezerPlaylist(R"({"id": 9, "title": "Bachata 90s", "nb_tracks": 40, "creator": {"name": "Deezer Latino"},
+                                                      "picture_medium": "https://x/p.jpg"})", playlist, error));
+            expect(playlist.title == "Bachata 90s" && playlist.owner == "Deezer Latino" && playlist.tracks == 40);
+
+            bool more = false;
+            const auto page = SongLists::parseDeezerTracks(deezerTracks({ { 501, "Burbujas de Amor", 1 }, { 502, "La Bilirrubina", 2 } }, true),
+                                                           error, more);
+            expect(more, "hay otra página");
+            expect(page.size() == 2 && page[1].id == 502 && page[1].position == 2 && page[1].artist == "Juan Luis Guerra");
+            SongLists::parseDeezerTracks(deezerTracks({ { 503, "Rosalía", 3 } }, false), error, more);
+            expect(!more);
+            expect(SongLists::deezerAlbumTracksUrl(55, 100).endsWith("/album/55/tracks?limit=100&index=100"));
+        }
+
+        beginTest("yt-dlp: la lista se lee sin descargar nada; cada línea es un video");
+        {
+            DownloadTools::Paths tools;
+            tools.ytDlp = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("yt-dlp.exe");
+            const auto args = SongLists::listArguments(tools, "https://www.youtube.com/playlist?list=PLx");
+            expect(args.contains("--flat-playlist") && args.contains("--no-config"));
+            expectEquals(args[args.indexOf("--playlist-items") + 1], juce::String("1:" + juce::String(SongLists::maxSongs)));
+            expectEquals(args[args.size() - 2], juce::String("--"), "la dirección no se confunde con una opción");
+            expectEquals(args[args.size() - 1], juce::String("https://www.youtube.com/playlist?list=PLx"));
+
+            SongLists::Entry entry;
+            juce::String title;
+            int count = 0;
+            expect(SongLists::parseListLine(listLine("v0ckuv1xBm0", "249.0", "\"Burbujas De Amor\"", "\"Juan Luis Guerra 4.40 - Topic\"",
+                                                     "\"Album - Bachata Rosa\"", "10", 1), entry, title, count));
+            expectEquals(entry.video.id, juce::String("v0ckuv1xBm0"));
+            expectEquals(entry.video.duration, 249);
+            expectEquals(entry.video.title, juce::String("Burbujas De Amor"));
+            expectEquals(entry.video.artists, juce::String("Juan Luis Guerra 4.40"), "sin \" - Topic\"");
+            expect(entry.video.kind == SongSearch::Video::Kind::OfficialAudio && entry.available && entry.index == 1);
+            expectEquals(title, juce::String("Album - Bachata Rosa"));
+            expectEquals(count, 10);
+
+            expect(SongLists::parseListLine(listLine("BBBBBBBBBBB", "NA", "\"[Private video]\"", "NA", "NA", "NA", 3), entry, title, count));
+            expect(!entry.available, "un video privado sigue en la lista, sin poder bajarse");
+            expectEquals(title, juce::String("Album - Bachata Rosa"), "NA no borra el título");
+            expect(SongLists::parseListLine(listLine("CCCCCCCCCCC", "200", "\"Con \\\"comillas\\\" y tilde \\u00e1\"", "\"Canal\"", "NA", "NA", 4),
+                                            entry, title, count));
+            expectEquals(entry.video.title, juce::String::fromUTF8("Con \"comillas\" y tilde á"));
+            expect(!SongLists::parseListLine("[youtube:tab] Downloading webpage", entry, title, count));
+            expect(!SongLists::parseListLine(listLine("NA", "NA", "NA", "NA", "NA", "NA", 5), entry, title, count));
+        }
+
+        beginTest("Un video sin datos de Deezer: artista y título salen del título del video o del canal");
+        {
+            auto v = SongSearchTests::video("Juan Luis Guerra - Burbujas de Amor (Video Oficial) [HD]", "", 250, false,
+                                            SongSearch::Video::Kind::Unknown);
+            v.channel = "JuanLuisGuerraVEVO";
+            auto g = SongLists::guessFromVideo(v);
+            expectEquals(g.artist, juce::String("Juan Luis Guerra"));
+            expectEquals(g.title, juce::String("Burbujas de Amor"));
+
+            v.title = juce::String::fromUTF8("Frío Frío (En Vivo) | Asondeguerra Tour");
+            v.channel = "Juan Luis Guerra Official";
+            g = SongLists::guessFromVideo(v);
+            expectEquals(g.artist, juce::String("Juan Luis Guerra"), "el canal, sin \"Official\"");
+            expectEquals(g.title, juce::String::fromUTF8("Frío Frío (En Vivo)"), "la versión queda; lo de después de la barra, no");
+
+            v.title = juce::String::fromUTF8("Carlos Vives – La Gota Fría (Letra)");
+            g = SongLists::guessFromVideo(v);
+            expect(g.artist == "Carlos Vives" && g.title == juce::String::fromUTF8("La Gota Fría"), g.artist + " / " + g.title);
+
+            v.id = "AAAAAAAAAAA";
+            const auto t = SongLists::trackFromVideo(v);
+            expect(t.id < 0, "no es de Deezer");
+            expect(SongLists::trackFromVideo(v).id == t.id, "el mismo video, el mismo id");
+            v.id = "AAAAAAAAAAB";
+            expect(SongLists::trackFromVideo(v).id != t.id);
+
+            juce::String error;
+            const auto candidates = SongSearch::parseDeezerSearch(SongSearchTests::deezerSearch(), error);
+            double score = 0.0;
+            const auto burbujas = SongSearchTests::video("Burbujas De Amor", "Juan Luis Guerra 4.40", 249);
+            expectEquals(SongLists::bestDeezerMatch(candidates, burbujas, score), 0);
+            expect(score >= SongSearch::goodMatch);
+            expectEquals(SongLists::bestDeezerMatch(candidates, SongSearchTests::video("Obsesión", "Aventura", 250), score), -1);
+        }
+
+        beginTest("Tiempo: con las pausas de YouTube, 20 por hora");
+        {
+            expectEquals(SongLists::estimateSeconds(0), 0);
+            const int one = SongLists::estimateSeconds(1);
+            expect(one >= SongDownload::secondsBetween && one < 300);
+            expectEquals(SongLists::estimateSeconds(SongDownload::perHour), SongDownload::perHour * one);
+            expectEquals(SongLists::estimateSeconds(SongDownload::perHour + 1), 3600 + one, "la 21 espera la hora siguiente");
+            expect(SongLists::estimateSeconds(100) > 4 * 3600);
+        }
+
+        beginTest("Un álbum de Deezer: sus canciones por páginas, lo que ya está y el video de cada una");
+        {
+            SongSearchTests::FakeServices services;
+            std::atomic<int> trackPages { 0 };
+            auto base = services.transport();
+            HttpTransport::Transport transport = [&](const HttpTransport::Request& r) -> HttpTransport::Response {
+                if (r.url.contains("api.deezer.com/album/55/tracks")) {
+                    ++trackPages;
+                    return r.url.endsWith("index=0") ? HttpTransport::Response { 200, deezerTracks({ { 501, "Burbujas de Amor", 1 }, { 502, "La Bilirrubina", 2 } }, true), {} }
+                                                     : HttpTransport::Response { 200, deezerTracks({ { 503, "Rosalía", 3 } }, false), {} };
+                }
+                if (r.url.contains("api.deezer.com/album/55")) return { 200, deezerAlbum(), {} };
+                if (r.url.contains("music.youtube.com")) {
+                    const auto query = juce::JSON::parse(r.body)["query"].toString();
+                    base(r);  // se cuenta
+                    if (query.contains("Bilirrubina"))
+                        return { 200, SongSearchTests::musicSearch({ SongSearchTests::musicItem("BF3yLhIgkXU", "La Bilirrubina", "Juan Luis Guerra 4.40", "Bachata Rosa", "3:34") }), {} };
+                    return { 200, SongSearchTests::musicSearch({}), {} };
+                }
+                return base(r);
+            };
+            SongSearcher searcher(transport, "es");
+            searcher.setListIntervals(0, 0);
+            SongLists::Album album;
+            album.id = 55;
+            album.title = "Bachata Rosa";
+            album.artist = "Juan Luis Guerra 4.40";
+            album.tracks = 3;
+            searcher.openAlbum(album, { ownedBurbujas() });
+            expect(searcher.getList().state == SongSearcher::List::State::Loading);
+            expect(SongSearchTests::waitFor([&] { return searcher.getList().state == SongSearcher::List::State::Done; }, 10000),
+                   "terminó de buscar");
+            const auto list = searcher.getList();
+            expectEquals((int) list.items.size(), 3);
+            expectEquals(trackPages.load(), 2, "las dos páginas");
+            expectEquals(list.year, 1990);
+            expect(list.coverUrl.isNotEmpty());
+            if (list.items.size() != 3) return;
+            expect(list.items[0].ownedId == 77 && list.items[0].state == SongSearcher::ListItem::State::Skipped,
+                   "la que ya está no se busca");
+            expect(list.items[2].track.position == 3 && list.items[2].track.album == "Bachata Rosa");
+            SongSearcher::Links links;
+            expect(searcher.getLinks(502, links) && !links.videos.empty() && links.videos.front().id == "BF3yLhIgkXU"
+                   && links.videos.front().score >= SongSearch::goodMatch, "la de YouTube Music coincide");
+            expect(searcher.getLinks(503, links) && links.state == SongSearcher::Links::State::Done && links.videos.empty(),
+                   "la que no aparece queda sin video");
+            expectEquals(services.count("music.youtube.com"), 2, "solo las que faltan");
+
+            searcher.closeList();
+            expect(searcher.getList().items.empty());
+        }
+
+        beginTest("Una lista de YouTube: se lee con yt-dlp y cada video busca sus datos en Deezer");
+        {
+            SongSearchTests::FakeServices services;
+            SongSearcher searcher(services.transport(), "es");
+            searcher.setListIntervals(0, 0);
+            juce::String readUrl;
+            searcher.setListReader([&readUrl](const juce::String& url, const ProcessRunner::LineCallback& onLine, const ProcessRunner::StopCheck&) {
+                readUrl = url;
+                onLine("[youtube:tab] Extracting URL");
+                onLine(listLine("v0ckuv1xBm0", "249.0", "\"Burbujas De Amor\"", "\"Juan Luis Guerra 4.40 - Topic\"", "\"Mis bachatas\"", "3", 1));
+                onLine(listLine("AAAAAAAAAAA", "200", "\"Banda Desconocida - Mi Canción Rara (Video Oficial)\"", "\"Banda Desconocida\"",
+                                "\"Mis bachatas\"", "3", 2));
+                onLine(listLine("BBBBBBBBBBB", "NA", "\"[Deleted video]\"", "NA", "\"Mis bachatas\"", "3", 3));
+                return 0;
+            });
+            searcher.openLink(SongLists::parseLink("https://music.youtube.com/playlist?list=PLabcdefghij"), { ownedBurbujas() });
+            expect(SongSearchTests::waitFor([&] { return searcher.getList().state == SongSearcher::List::State::Done; }, 10000));
+            const auto list = searcher.getList();
+            expectEquals(readUrl, juce::String("https://www.youtube.com/playlist?list=PLabcdefghij"));
+            expect(list.source == SongSearcher::List::Source::YouTube);
+            expectEquals(list.title, juce::String("Mis bachatas"));
+            expectEquals((int) list.items.size(), 3);
+            if (list.items.size() != 3) return;
+            const auto& first = list.items[0];
+            expect(first.fromDeezer && first.track.id == 1857061907LL && first.track.isrc == "USJ3V1862529", "los datos de Deezer");
+            expectEquals(first.video.id, juce::String("v0ckuv1xBm0"), "el video es el de la lista");
+            expectEquals(first.ownedId, 77);
+            const auto& second = list.items[1];
+            expect(!second.fromDeezer && second.track.id < 0, "Deezer no la tiene: los datos del video");
+            expectEquals(second.track.artist, juce::String("Banda Desconocida"));
+            expectEquals(second.track.title, juce::String::fromUTF8("Mi Canción Rara"));
+            expect(second.available && !list.items[2].available && list.items[2].state == SongSearcher::ListItem::State::Skipped);
+            expectEquals(services.count("api.deezer.com/search"), 2, "el borrado no se busca");
+            expectEquals(services.count("youtube.com/youtubei"), 0, "no se busca en YouTube: el video ya está");
+        }
+
+        beginTest("Una lista de YouTube que no se puede leer dice por qué");
+        {
+            auto open = [](SongSearcher::ListReader reader) {
+                SongSearchTests::FakeServices services;
+                SongSearcher searcher(services.transport(), "es");
+                if (reader) searcher.setListReader(reader);
+                searcher.openLink(SongLists::parseLink("https://www.youtube.com/playlist?list=PLabcdefghij"), {});
+                SongSearchTests::waitFor([&] { return searcher.getList().state == SongSearcher::List::State::Error; });
+                return searcher.getList().error;
+            };
+            expectEquals(open({}), juce::String("tools"), "sin yt-dlp");
+            expectEquals(open([](const juce::String&, const ProcessRunner::LineCallback&, const ProcessRunner::StopCheck&) {
+                return (int) SongLists::youTubePaused;
+            }), juce::String("youtube_wait"));
+            expectEquals(open([](const juce::String&, const ProcessRunner::LineCallback& onLine, const ProcessRunner::StopCheck&) {
+                onLine("ERROR: [youtube:tab] PLabcdefghij: The playlist does not exist.");
+                return 1;
+            }), juce::String("unavailable"));
+            expectEquals(open([](const juce::String&, const ProcessRunner::LineCallback&, const ProcessRunner::StopCheck&) { return 0; }),
+                         juce::String("empty"));
+        }
+
+        beginTest("Descargas en grupo: de a una, y a la biblioteca en un solo lote (Deshacer importación las quita todas)");
+        {
+            LibraryFixture fx;
+            SongDownloadTests::FakeYtDlp unused;
+            Downloads yt;
+            yt.audio["AAAAAAAAAAA"] = SongDownloadTests::encodeMp3(6.0);
+            yt.audio["BBBBBBBBBBB"] = SongDownloadTests::encodeMp3(9.0);
+            auto services = SongDownloadTests::fakeServices(fx.lab.root, unused);
+            services.run = yt.runner();
+            SongDownloader downloader(fx.library, services);
+            const int group = downloader.startGroup("Juan Luis Guerra 4.40 - Bachata Rosa");
+            expect(group > 0);
+            const int a = downloader.enqueue(song(501, "Burbujas de Amor"), SongDownloadTests::video("AAAAAAAAAAA"), group);
+            const int b = downloader.enqueue(song(502, "La Bilirrubina"), SongDownloadTests::video("BBBBBBBBBBB"), group);
+            const auto jobA = SongDownloadTests::finished(downloader, a);
+            const auto jobB = SongDownloadTests::finished(downloader, b);
+            expect(jobA.has_value() && jobA->state == SongDownloader::State::Done, jobA.has_value() ? jobA->detail : juce::String("timeout"));
+            expect(jobB.has_value() && jobB->state == SongDownloader::State::Done, jobB.has_value() ? jobB->detail : juce::String("timeout"));
+            expect(jobA.has_value() && jobA->groupId == group);
+
+            const auto batches = fx.library.getImportBatches();
+            expectEquals((int) batches.size(), 1, "un solo lote");
+            if (!batches.empty()) {
+                expectEquals(batches[0].pending, 2);
+                expectEquals(juce::String::fromUTF8(batches[0].source.c_str()), juce::String("YouTube: Juan Luis Guerra 4.40 - Bachata Rosa"));
+                const auto saved = downloader.getGroup(group);
+                expect(saved.has_value() && saved->batch == batches[0].id, "el grupo recuerda su lote");
+                expectEquals(fx.library.undoImportBatch(batches[0].id), 2, "deshacer quita las dos");
+            }
+            expect(fx.library.getDatabase().getQueuedDownloads().empty(), "lo terminado sale de la cola guardada");
+        }
+
+        beginTest("Una canción sin video lo busca en YouTube al llegar su turno; si ninguno coincide bien, no se baja");
+        {
+            LibraryFixture fx;
+            SongDownloadTests::FakeYtDlp unused;
+            Downloads yt;
+            yt.audio["G6fJreMyIks"] = SongDownloadTests::encodeMp3(6.0);
+            SongSearchTests::FakeServices web;
+            web.music = { 200, SongSearchTests::musicSearch({ SongSearchTests::musicItem("G6fJreMyIks", "La Bilirrubina", "Juan Luis Guerra 4.40",
+                                                                                          "Bachata Rosa", "3:34") }), {} };
+            auto services = SongDownloadTests::fakeServices(fx.lab.root, unused);
+            services.run = yt.runner();
+            services.transport = web.transport();
+            SongDownloader downloader(fx.library, services);
+            const int found = downloader.enqueue(song(502, "La Bilirrubina"), {});
+            expect(found > 0, "sin video también entra a la fila");
+            const auto job = SongDownloadTests::finished(downloader, found);
+            expect(job.has_value() && job->state == SongDownloader::State::Done, job.has_value() ? job->detail : juce::String("timeout"));
+            expect(job.has_value() && job->video.id == "G6fJreMyIks", "con el video que encontró");
+
+            const int missing = downloader.enqueue(song(503, "Una Que No Existe"), {});
+            const auto failed = SongDownloadTests::finished(downloader, missing);
+            expect(failed.has_value() && failed->state == SongDownloader::State::Failed && failed->problem == SongDownload::Problem::NoMatch);
+            expectEquals(yt.count.load(), 1, "la que no coincide no se baja");
+        }
+
+        beginTest("La cola se guarda: al cerrar a mitad de un álbum, al abrir sigue con las que faltan, en el mismo lote");
+        {
+            LibraryFixture fx;
+            SongDownloadTests::FakeYtDlp unused;
+            Downloads yt;
+            yt.audio["AAAAAAAAAAA"] = SongDownloadTests::encodeMp3(6.0);
+            yt.audio["BBBBBBBBBBB"] = SongDownloadTests::encodeMp3(9.0);
+            auto services = SongDownloadTests::fakeServices(fx.lab.root, unused);
+            services.run = yt.runner();
+            yt.block = true;
+            {
+                SongDownloader downloader(fx.library, services);
+                const int group = downloader.startGroup("Juan Luis Guerra 4.40 - Bachata Rosa");
+                const int a = downloader.enqueue(song(501, "Burbujas de Amor"), SongDownloadTests::video("AAAAAAAAAAA"), group);
+                downloader.enqueue(song(502, "La Bilirrubina"), SongDownloadTests::video("BBBBBBBBBBB"), group);
+                expect(SongDownloadTests::waitFor([&] {
+                    for (const auto& j : downloader.getJobs())
+                        if (j.id == a) return j.state == SongDownloader::State::Downloading;
+                    return false;
+                }));
+                expectEquals((int) fx.library.getDatabase().getQueuedDownloads().size(), 2);
+            }  // se cierra RAAADIO a mitad de la primera
+            expectEquals((int) fx.library.getDatabase().getQueuedDownloads().size(), 2, "las dos siguen guardadas");
+
+            yt.block = false;
+            SongDownloader reopened(fx.library, services);
+            auto jobs = reopened.getJobs();
+            expectEquals((int) jobs.size(), 2, "vuelven a la fila");
+            expect(SongDownloadTests::waitFor([&] {
+                jobs = reopened.getJobs();
+                return jobs.size() == 2 && jobs[0].isFinished() && jobs[1].isFinished();
+            }, 30000));
+            for (const auto& j : jobs) {
+                expect(j.state == SongDownloader::State::Done, j.detail);
+                expect(j.groupId > 0 && reopened.getGroup(j.groupId).has_value(), "con su grupo");
+            }
+            const auto batches = fx.library.getImportBatches();
+            expect(batches.size() == 1 && batches[0].pending == 2, "en un solo lote");
+            expect(fx.library.getDatabase().getQueuedDownloads().empty());
+
+            // Cancelar el grupo quita las que faltan (y no quedan guardadas).
+            yt.block = true;
+            const int other = reopened.startGroup("Playlist Mis bachatas");
+            const int c = reopened.enqueue(song(504, "Rosalía"), SongDownloadTests::video("CCCCCCCCCCC"), other);
+            const int d = reopened.enqueue(song(505, "Carta de Amor"), SongDownloadTests::video("DDDDDDDDDDD"), other);
+            expect(SongDownloadTests::waitFor([&] {
+                for (const auto& j : reopened.getJobs())
+                    if (j.id == c) return j.state == SongDownloader::State::Downloading;
+                return false;
+            }));
+            reopened.cancelGroup(other);
+            const auto cancelledC = SongDownloadTests::finished(reopened, c, 5000);
+            const auto cancelledD = SongDownloadTests::finished(reopened, d, 5000);
+            expect(cancelledC.has_value() && cancelledC->state == SongDownloader::State::Cancelled);
+            expect(cancelledD.has_value() && cancelledD->state == SongDownloader::State::Cancelled);
+            expect(fx.library.getDatabase().getQueuedDownloads().empty(), "lo cancelado no vuelve al abrir");
+        }
+
+        beginTest("Base: los grupos y la cola de descargas");
+        {
+            LibraryFixture fx;
+            auto& db = fx.library.getDatabase();
+            const int group = db.addDownloadGroup("Bachata Rosa");
+            expect(group > 0);
+            const int row = db.addQueuedDownload(group, R"({"track": {"id": 1}})");
+            expect(row > 0);
+            auto rows = db.getQueuedDownloads();
+            expect(rows.size() == 1 && rows[0].groupId == group && juce::String(rows[0].data).contains("\"id\": 1"));
+            expect(db.setDownloadGroupBatch(group, 12));
+            auto groups = db.getDownloadGroups();
+            expect(groups.size() == 1 && groups[0].batch == 12 && juce::String(groups[0].name) == "Bachata Rosa");
+            expect(db.removeFinishedDownloadGroups());
+            expectEquals((int) db.getDownloadGroups().size(), 1, "un grupo con canciones en la cola se queda");
+            expect(db.removeQueuedDownload(row));
+            expect(db.removeFinishedDownloadGroups());
+            expect(db.getDownloadGroups().empty() && db.getQueuedDownloads().empty());
+        }
+
+        beginTest("Guardar una canción y su video para la cola guardada");
+        {
+            auto t = SongDownloadTests::frioFrio();
+            t.position = 4;
+            t.link = "https://www.deezer.com/track/42";
+            const auto back = SongSearch::trackFromVar(SongSearch::toVar(t));
+            expect(back.id == t.id && back.title == t.title && back.version == t.version && back.isrc == t.isrc && back.year == t.year);
+            expect(back.featured == t.featured && back.position == 4 && back.link == t.link && back.album == t.album);
+            auto v = SongSearchTests::video("Burbujas De Amor", "Juan Luis Guerra 4.40", 249);
+            v.id = "v0ckuv1xBm0";
+            v.score = 0.93;
+            const auto video = SongSearch::videoFromVar(SongSearch::toVar(v));
+            expect(video.id == v.id && video.title == v.title && video.kind == v.kind && video.fromMusic == v.fromMusic
+                   && std::abs(video.score - 0.93) < 0.001);
         }
     }
 };
@@ -9161,9 +9659,10 @@ public:
             pumpMessagesUntil([&] { return ui::draws(search) && ui::find<juce::ListBox>(search) != nullptr; }, 5000);
             dispatchMessagesFor(300);
             ui::externalActions().clear();
-            ui::exercise(search, {}, "Juan Luis Guerra", 1);
+            // Las canciones (los álbumes, abajo: su botón cambiaría la página a mitad del recorrido).
+            ui::exercise(search, { "online_mode_albums" }, "Juan Luis Guerra", 1);
             dispatchMessagesFor(300);
-            ui::exercise(search, {}, "Juan Luis Guerra", 0);
+            ui::exercise(search, { "online_mode_albums" }, "Juan Luis Guerra", 0);
             expect(ui::externalActions().size() > 2, "abrir YouTube, Deezer y Spotify y copiar el enlace (anotado)");
             expect(closed > 0);
             search.keyPressed(juce::KeyPress('c', juce::ModifierKeys::commandModifier, 0));
@@ -9171,6 +9670,39 @@ public:
             search.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey));
             search.search("Burbujas de amor");
             dispatchMessagesFor(500);
+            expect(ui::draws(search));
+
+            // Álbumes: buscar, abrir uno, marcar, descargar las marcadas, cancelarlas y volver.
+            search.setListIntervals(0, 0);
+            search.setAlbumMode(true);
+            search.search("Juan Luis Guerra");
+            auto* table = ui::find<juce::TableListBox>(search);
+            expect(table != nullptr && pumpMessagesUntil([&] { return table->getNumRows() == 10; }, 5000), "los álbumes");
+            expect(ui::draws(search));
+            expect(ui::click(search, "tip_online_album_open"), "abrir el álbum");
+            auto* download = ui::button(search, "tip_online_list_download");
+            expect(download != nullptr && pumpMessagesUntil([&] { return ui::shown(*download) && download->isEnabled(); }, 10000),
+                   "sus canciones, con las que coinciden marcadas");
+            expect(table->getNumRows() == 10);
+            expect(ui::draws(search));
+            expect(ui::click(search, "online_list_check_none"));
+            expect(!download->isEnabled(), "ninguna marcada");
+            table->selectRow(1);
+            dispatchMessagesFor(30);
+            search.keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+            expect(download->isEnabled(), "la barra espaciadora marca la elegida");
+            expect(ui::click(search, "tip_online_list_download"));
+            for (int i = 0; i < 3 && answerModal(1, 500); ++i) {}  // el aviso de uso, si no se aceptó antes
+            expect(pumpMessagesUntil([&] { return !download->isEnabled(); }, 3000), "ya está en la fila");
+            auto* cancel = ui::button(search, "tip_online_list_cancel");
+            expect(cancel != nullptr && ui::shown(*cancel), "se puede cancelar lo que falta de la lista");
+            expect(ui::click(search, "tip_online_list_cancel"));
+            ui::exercise(search, { "online_mode_albums", "online_mode_songs", "online_search_btn", "tip_online_list_back" }, {}, 0);
+            expect(ui::click(search, "tip_online_list_back"), "volver");
+            expect(pumpMessagesUntil([&] { return table->getNumRows() == 10 && !ui::shown(*download); }, 3000), "de nuevo los álbumes");
+            for (const auto* link : { "https://open.spotify.com/playlist/37i9dQZF1DX", "https://www.youtube.com/watch?v=dQw4w9WgXcQ" })
+                search.search(link);  // se explica en el pie: no se abre nada
+            dispatchMessagesFor(100);
             expect(ui::draws(search));
         }
 
@@ -9383,6 +9915,7 @@ static CatalogToolsTests catalogToolsTests;
 static OnlineIdentityTests onlineIdentityTests;
 static SongSearchTests songSearchTests;
 static SongDownloadTests songDownloadTests;
+static SongListTests songListTests;
 static ConversionTests conversionTests;
 static DeckCueTests deckCueTests;
 static GeneratorTests generatorTests;

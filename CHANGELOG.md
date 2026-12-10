@@ -62,6 +62,20 @@ calidad de audio, pauta publicitaria, datos y organización del repositorio.
   canción espera en vez de fallar. Cancelar cierra todo el árbol de procesos (job object).
   Cada intento queda en la tabla `downloads`. Aviso de derechos y términos de uso la primera
   vez. Las descargas siguen aunque se cierre la ventana de búsqueda.
+- **Álbumes y playlists** (`SongLists`, `SongSearcher::openAlbum/openLink`): la ventana de
+  búsqueda tiene *Canciones* y *Álbumes*. Un álbum de Deezer se abre con sus canciones en una
+  lista con casillas; a cada una se le busca su video (igual que a una canción suelta, con 3 s
+  entre búsquedas) y vienen marcadas las que no están en la biblioteca y coinciden bien. Cada
+  fila se puede abrir para elegir otro video. Pegando un enlace se abren también playlists de
+  Deezer y listas de YouTube o YouTube Music (incluidos sus álbumes): yt-dlp las lee sin bajar
+  nada y cada video busca sus datos en Deezer (si no los tiene, se sacan del título del video).
+  Spotify no se puede leer sin una cuenta de desarrollador y se explica. Hasta 100 canciones
+  por lista. *Descargar N* las pone en la fila con el tiempo estimado; se bajan de a una con
+  el mismo ritmo de siempre y entran a la biblioteca **en un solo lote** (*Deshacer
+  importación* quita el álbum entero). Una canción que llega sin video lo busca al llegar su
+  turno y solo se baja si coincide bien. **La fila se guarda** (tablas `download_groups` y
+  `download_queue`): si se cierra RAAADIO a mitad de un álbum, al abrirlo sigue con las que
+  faltan. *Cancelar las que faltan* quita el resto de la lista.
 - **Importar audios de WhatsApp, M4A y AAC** (`AudioConverter`): las notas de voz (Opus, en
   `.opus` o `.ogg`), `.m4a`, `.aac`, `.amr` y `.mpeg` se convierten a FLAC de 16 bits con el
   FFmpeg de la descarga de canciones, con sus etiquetas y siempre al mismo archivo (así se

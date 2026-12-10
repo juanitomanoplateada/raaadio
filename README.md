@@ -247,6 +247,17 @@ demasiado o pide confirmar que no es un robot, la fila se detiene una hora (o se
 mantiene aunque se cierre el programa. Cancelar cierra yt-dlp y FFmpeg por completo, porque corren
 dentro de un *job object* de Windows. Cada intento queda anotado en la base.
 
+**Álbumes y playlists.** Con *Álbumes* se buscan álbumes en Deezer; al abrir uno aparecen sus
+canciones con una casilla, y a cada una se le busca su video (más espaciado que una canción
+suelta). Vienen marcadas las que la emisora no tiene y cuyo video coincide bien; las dudosas o
+repetidas quedan sin marcar, y cada fila se puede abrir para elegir otro video. En el buscador
+también se puede pegar el enlace de un álbum o una playlist de Deezer, YouTube o YouTube Music:
+yt-dlp lee la lista sin bajar nada y cada video busca sus datos en Deezer. Spotify no deja leer
+sus playlists sin una cuenta de desarrollador. Hasta 100 canciones por lista. *Descargar N* las
+pone en la fila con el tiempo estimado (20 por hora); entran a la biblioteca en un solo lote, que
+*Deshacer importación* quita entero. La fila se guarda: si se cierra RAAADIO a mitad de un
+álbum, al abrirlo sigue con las que faltan.
+
 La primera descarga muestra un aviso: bajar de YouTube va contra sus términos de uso, y emitir
 música requiere las licencias de comunicación pública del país.
 
@@ -695,6 +706,7 @@ Source/
 │   ├── HttpTransport.*       pedidos HTTP de los servicios en línea (reemplazable en pruebas)
 │   ├── SongSearch.*          Deezer y YouTube: pedidos, respuestas y coincidencias
 │   ├── SongSearcher.*        búsqueda de canciones en su hilo, con pausas para YouTube
+│   ├── SongLists.*           álbumes y playlists: enlaces, Deezer, listas de yt-dlp, datos de un video
 │   ├── DownloadTools.*       yt-dlp, FFmpeg y Deno: ubicación, instalación y verificación
 │   ├── SongDownload.*        argumentos, progreso, errores y ritmo de yt-dlp
 │   ├── SongDownloader.*      fila de descargas en su hilo: pausas, etiquetas e importación

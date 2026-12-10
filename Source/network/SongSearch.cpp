@@ -153,25 +153,32 @@ std::vector<Track> parseDeezerSearch(const juce::String& json, juce::String& err
     }
     if (const auto* data = root["data"].getArray()) {
         for (const auto& item : *data) {
-            if (item["type"].toString().isNotEmpty() && item["type"].toString() != "track") continue;
             Track t;
-            t.id = (juce::int64) item["id"];
-            t.title = item["title"].toString().trim();
-            t.titleShort = item["title_short"].toString().trim();
-            if (t.titleShort.isEmpty()) t.titleShort = t.title;
-            t.version = item["title_version"].toString().trim();
-            t.artist = item["artist"]["name"].toString().trim();
-            t.album = item["album"]["title"].toString().trim();
-            t.coverUrl = item["album"]["cover_medium"].toString();
-            t.isrc = item["isrc"].toString();
-            t.link = item["link"].toString();
-            t.duration = (int) item["duration"];
-            t.rank = (int) item["rank"];
-            t.explicitLyrics = (bool) item["explicit_lyrics"];
-            if (t.id != 0 && t.title.isNotEmpty()) tracks.push_back(std::move(t));
+            if (readDeezerTrack(item, t)) tracks.push_back(std::move(t));
         }
     }
     return tracks;
+}
+
+bool readDeezerTrack(const juce::var& item, Track& t) {
+    if (!item.isObject()) return false;
+    if (item["type"].toString().isNotEmpty() && item["type"].toString() != "track") return false;
+    t.id = (juce::int64) item["id"];
+    t.title = item["title"].toString().trim();
+    t.titleShort = item["title_short"].toString().trim();
+    if (t.titleShort.isEmpty()) t.titleShort = t.title;
+    t.version = item["title_version"].toString().trim();
+    t.artist = item["artist"]["name"].toString().trim();
+    t.album = item["album"]["title"].toString().trim();
+    t.coverUrl = item["album"]["cover_medium"].toString();
+    t.isrc = item["isrc"].toString();
+    t.link = item["link"].toString();
+    t.duration = (int) item["duration"];
+    t.rank = (int) item["rank"];
+    t.position = (int) item["track_position"];
+    t.explicitLyrics = (bool) item["explicit_lyrics"];
+    // Las canciones que Deezer ya no tiene (readable: false) igual sirven: se buscan en YouTube.
+    return t.id != 0 && t.title.isNotEmpty();
 }
 
 bool parseDeezerTrack(const juce::String& json, Track& track) {
@@ -374,6 +381,92 @@ void rank(const Track& track, std::vector<Video>& videos) {
         return a.fromMusic && !b.fromMusic;  // a igual puntaje, el audio de YouTube Music
     });
 }
+
+std::vector<Video> findVideos(const Track& track, const juce::String& language, const Ask& ask, juce::String& error,
+                              int maxVideos) {
+    const auto query = youTubeQuery(track);
+    std::vector<Video> videos;
+    error = {};
+    const bool musicOk = ask(youTubeMusicSearch(query, language), true, videos, error);
+    rank(track, videos);
+    if ((videos.empty() || videos.front().score < goodMatch) && error != "youtube_wait") {
+        juce::String webError;
+        if (ask(youTubeSearch(query, language), false, videos, webError)) error = {};
+        else if (!musicOk || webError == "youtube_wait") error = webError;
+        rank(track, videos);
+    }
+    if (maxVideos > 0 && videos.size() > (size_t) maxVideos) videos.resize((size_t) maxVideos);
+    return videos;
+}
+
+//==============================================================================
+// Guardar
+
+juce::var toVar(const Track& t) {
+    auto* o = new juce::DynamicObject();
+    o->setProperty("id", t.id);
+    o->setProperty("title", t.title);
+    o->setProperty("titleShort", t.titleShort);
+    o->setProperty("version", t.version);
+    o->setProperty("artist", t.artist);
+    o->setProperty("featured", t.featured.joinIntoString("\n"));
+    o->setProperty("album", t.album);
+    o->setProperty("isrc", t.isrc);
+    o->setProperty("link", t.link);
+    o->setProperty("cover", t.coverUrl);
+    o->setProperty("duration", t.duration);
+    o->setProperty("year", t.year);
+    o->setProperty("position", t.position);
+    return juce::var(o);
+}
+
+Track trackFromVar(const juce::var& v) {
+    Track t;
+    t.id = (juce::int64) v["id"];
+    t.title = v["title"].toString();
+    t.titleShort = v["titleShort"].toString();
+    t.version = v["version"].toString();
+    t.artist = v["artist"].toString();
+    t.featured = juce::StringArray::fromLines(v["featured"].toString());
+    t.featured.removeEmptyStrings();
+    t.album = v["album"].toString();
+    t.isrc = v["isrc"].toString();
+    t.link = v["link"].toString();
+    t.coverUrl = v["cover"].toString();
+    t.duration = (int) v["duration"];
+    t.year = (int) v["year"];
+    t.position = (int) v["position"];
+    return t;
+}
+
+juce::var toVar(const Video& video) {
+    auto* o = new juce::DynamicObject();
+    o->setProperty("id", video.id);
+    o->setProperty("title", video.title);
+    o->setProperty("artists", video.artists);
+    o->setProperty("channel", video.channel);
+    o->setProperty("duration", video.duration);
+    o->setProperty("kind", (int) video.kind);
+    o->setProperty("music", video.fromMusic);
+    o->setProperty("score", video.score);
+    return juce::var(o);
+}
+
+Video videoFromVar(const juce::var& v) {
+    Video video;
+    video.id = v["id"].toString();
+    video.title = v["title"].toString();
+    video.artists = v["artists"].toString();
+    video.channel = v["channel"].toString();
+    video.duration = (int) v["duration"];
+    const int kind = (int) v["kind"];
+    video.kind = kind >= 0 && kind <= (int) Video::Kind::UserUpload ? (Video::Kind) kind : Video::Kind::Unknown;
+    video.fromMusic = (bool) v["music"];
+    video.score = (double) v["score"];
+    return video;
+}
+
+//==============================================================================
 
 int findInLibrary(const Track& track, const std::vector<Database::KeyRow>& library) {
     const auto title = words(withoutBrackets(track.titleShort.isNotEmpty() ? track.titleShort : track.title));

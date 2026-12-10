@@ -313,6 +313,20 @@ public:
     struct DownloadStart { std::string startedAt, videoId; };
     std::vector<DownloadStart> getDownloadStartsSince(int minutes);
 
+    // La fila de descargas de canciones, para que siga aunque se cierre el programa: cada
+    // canción que falta bajar (sus datos, en JSON) y los grupos (un álbum o una playlist; todas
+    // sus canciones entran en el mismo lote de importación).
+    struct DownloadGroupRow { int id = -1; std::string name; int batch = 0; };
+    int addDownloadGroup(const std::string& name);  // -1 si falla
+    bool setDownloadGroupBatch(int groupId, int batch);
+    std::vector<DownloadGroupRow> getDownloadGroups();
+    struct QueuedDownloadRow { int id = -1; int groupId = 0; std::string data; };
+    int addQueuedDownload(int groupId, const std::string& data);  // -1 si falla
+    bool removeQueuedDownload(int id);
+    std::vector<QueuedDownloadRow> getQueuedDownloads();  // en el orden en que se agregaron
+    // Borra los grupos que ya no tienen canciones en la fila.
+    bool removeFinishedDownloadGroups();
+
     // Huella acústica: una por pista de música (ver AcousticFingerprint).
     bool setFingerprint(int trackId, const std::vector<uint32_t>& fingerprint, int version);
     struct FingerprintRow {

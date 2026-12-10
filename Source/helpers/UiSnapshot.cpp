@@ -136,11 +136,83 @@ static juce::String demoMusicItem(const std::string& id, const std::string& titl
     return juce::String::fromUTF8(json.c_str());
 }
 
+// El álbum de la captura "online-list": la primera ya está en la biblioteca de muestra.
+struct DemoAlbumTrack { int id; const char* title; int duration; };
+static const DemoAlbumTrack demoAlbumTracks[] = {
+    { 3001, "Ojalá Que Llueva Café", 256 }, { 3002, "Woman del Callao", 231 }, { 3003, "Visa para un Sueño", 255 },
+    { 3004, "Razones", 268 }, { 3005, "Guavaberry", 239 }, { 3006, "Reina Mía", 244 },
+    { 3007, "La Gallera", 262 }, { 3008, "Me Enamoro de Ella", 248 }, { 3009, "Bachata en Fukuoka", 226 },
+    { 3010, "Ojalá Que Llueva Café (En Vivo)", 301 },
+};
+
 static HttpTransport::Response demoOnline(const HttpTransport::Request& request)
 {
     HttpTransport::Response r;
     r.status = 200;
-    if (request.url.contains("api.deezer.com/search"))
+    if (request.url.contains("api.deezer.com/search/album"))
+    {
+        struct Row { int id; const char* title; const char* type; int tracks; };
+        const Row rows[] = {
+            { 2001, "Ojalá Que Llueva Café", "album", 10 }, { 2002, "Bachata Rosa", "album", 10 },
+            { 2003, "Areíto", "album", 11 }, { 2004, "Fogaraté", "album", 12 },
+            { 2005, "Para Ti", "album", 10 }, { 2006, "La Llave de Mi Corazón", "album", 11 },
+            { 2007, "Colección Romántica", "compile", 16 }, { 2008, "A Son de Guerra", "album", 12 },
+            { 2009, "Entre Mar y Palmeras (En Vivo)", "album", 15 }, { 2010, "Bendiciones", "single", 1 },
+        };
+        juce::StringArray items;
+        for (const auto& row : rows)
+            items.add("{\"id\": " + juce::String(row.id) + ", \"title\": \"" + juce::String::fromUTF8(row.title)
+                      + "\", \"record_type\": \"" + row.type + "\", \"nb_tracks\": " + juce::String(row.tracks)
+                      + ", \"link\": \"https://www.deezer.com/album/" + juce::String(row.id)
+                      + "\", \"cover_medium\": \"demo://cover\", \"artist\": {\"name\": \"Juan Luis Guerra 4.40\"}}");
+        r.body = "{\"data\": [" + items.joinIntoString(", ") + "], \"total\": 10}";
+    }
+    else if (request.url.contains("api.deezer.com/album/2001/tracks"))
+    {
+        juce::StringArray items;
+        int position = 1;
+        for (const auto& row : demoAlbumTracks)
+        {
+            const auto title = juce::String::fromUTF8(row.title);
+            items.add("{\"id\": " + juce::String(row.id) + ", \"title\": \"" + title + "\", \"title_short\": \""
+                      + title.upToFirstOccurrenceOf(" (", false, false) + "\", \"title_version\": \""
+                      + title.fromFirstOccurrenceOf(" (", true, false).trim() + "\", \"duration\": " + juce::String(row.duration) + ", \"track_position\": " + juce::String(position++)
+                      + ", \"artist\": {\"name\": \"Juan Luis Guerra\"}}");
+        }
+        r.body = "{\"data\": [" + items.joinIntoString(", ") + "], \"total\": 10}";
+    }
+    else if (request.url.contains("api.deezer.com/album/2001"))
+    {
+        r.body = juce::String::fromUTF8(R"({"id": 2001, "title": "Ojalá Que Llueva Café", "artist": {"name": "Juan Luis Guerra 4.40"},
+                     "cover_medium": "demo://cover", "record_type": "album", "nb_tracks": 10, "release_date": "1989-06-01",
+                     "link": "https://www.deezer.com/album/2001"})");
+    }
+    else if (request.url.contains("music.youtube.com") && !request.body.contains("Burbujas"))
+    {
+        // Las del álbum: cada una con su audio, salvo "Razones" (solo un en vivo, dudoso) y
+        // "La Gallera" (no aparece).
+        const auto query = juce::JSON::parse(request.body)["query"].toString();
+        juce::StringArray items;
+        for (const auto& row : demoAlbumTracks)
+        {
+            const auto title = juce::String::fromUTF8(row.title);
+            if (!query.contains(title.upToFirstOccurrenceOf(" (", false, false)) || title == "La Gallera") continue;
+            if (title.contains("(") != query.contains("Vivo")) continue;
+            const auto id = "demo" + juce::String(row.id) + "abc";
+            if (title == "Razones")
+            {
+                items.add(demoMusicItem(id.toStdString(), "Razones (En Vivo en el Madison Square Garden)", "Juan Luis Guerra",
+                                        "Grandes Conciertos", "6:02", "41 K reproducciones"));
+                continue;
+            }
+            const auto length = juce::String(row.duration / 60) + ":" + juce::String(row.duration % 60).paddedLeft('0', 2);
+            items.add(demoMusicItem(id.toStdString(), title.toStdString(), "Juan Luis Guerra 4.40", "Ojalá Que Llueva Café",
+                                    length.toStdString(), "12 M reproducciones"));
+        }
+        r.body = R"({"contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {"content": {"sectionListRenderer": {"contents": [{"musicShelfRenderer": {"contents": [)"
+               + items.joinIntoString(", ") + "]}}]}}}}]}}}";
+    }
+    else if (request.url.contains("api.deezer.com/search"))
     {
         struct Row { int id; const char* title; const char* album; int duration; const char* isrc; };
         const Row rows[] = {
@@ -692,7 +764,7 @@ juce::Component* UiSnapshotRunner::createView()
         dialogView = std::make_unique<AdvancedImportDialog>(main->library);
         width = 520; height = 240;
     }
-    else if (view == "online-search")
+    else if (view == "online-search" || view == "online-albums" || view == "online-list")
     {
         // Una descarga a medias y otra en cola: yt-dlp de mentira que llega al 45 % y espera.
         const auto lab = PersistenceManager::getLibraryFolder().getParentDirectory();
@@ -727,11 +799,27 @@ juce::Component* UiSnapshotRunner::createView()
             v.score = 1.0;
             return v;
         };
-        demoDownloader->enqueue(demoTrack(1001, "Burbujas de Amor", 250), demoVideo("v0ckuv1xBm0"));
-        demoDownloader->enqueue(demoTrack(1003, "La Bilirrubina", 214), demoVideo("BF3yLhIgkXU"));
-
         auto search = std::make_unique<OnlineSearchView>(main->library, demoDownloader.get(), &demoOnline);
-        search->search("Juan Luis Guerra");
+        if (view == "online-list")
+        {
+            // Un álbum abierto con dos de sus canciones ya en la fila (una bajando).
+            const int group = demoDownloader->startGroup("Juan Luis Guerra 4.40 - " + juce::String::fromUTF8("Ojalá Que Llueva Café"));
+            demoDownloader->enqueue(demoTrack(3002, "Woman del Callao", 231), demoVideo("demo3002abc"), group);
+            demoDownloader->enqueue(demoTrack(3003, "Visa para un Sueño", 255), demoVideo("demo3003abc"), group);
+            search->setListIntervals(0, 0);
+            search->setAlbumMode(true);
+            search->search("https://www.deezer.com/album/2001");
+            // "Razones" elegida: su único video es un en vivo, dudoso.
+            juce::Component::SafePointer<juce::TableListBox> table(findFirstChild<juce::TableListBox>(search.get()));
+            juce::Timer::callAfterDelay(1000, [table] { if (table != nullptr) table->selectRow(3); });
+        }
+        else
+        {
+            demoDownloader->enqueue(demoTrack(1001, "Burbujas de Amor", 250), demoVideo("v0ckuv1xBm0"));
+            demoDownloader->enqueue(demoTrack(1003, "La Bilirrubina", 214), demoVideo("BF3yLhIgkXU"));
+            search->setAlbumMode(view == "online-albums");
+            search->search("Juan Luis Guerra");
+        }
         dialogView = std::move(search);
         width = options.width;
         height = options.height;

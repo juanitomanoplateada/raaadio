@@ -45,7 +45,9 @@ enum class Problem {
     LoginRequired,  // privado o pide iniciar sesión (RAAADIO no usa la sesión del navegador)
     NoAudio,        // la publicación no tiene video ni audio (una foto, un texto)
     Unsupported,    // yt-dlp no conoce ese sitio
-    Live            // una transmisión en vivo: no termina nunca
+    Live,           // una transmisión en vivo: no termina nunca
+    // Canciones de un álbum o una playlist que se buscan en YouTube al llegar su turno:
+    NoMatch         // ningún video coincide bien (se elige a mano)
 };
 Problem classify(const juce::String& output);
 // Cuánto esperar antes de volver a pedirle algo a YouTube después de ese problema (0: no hace

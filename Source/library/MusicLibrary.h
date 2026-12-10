@@ -28,8 +28,11 @@ public:
     // Una canción descargada (búsqueda en internet): entra por revisar como la música importada,
     // en un lote propio que se puede deshacer, y guarda su ISRC. Si hay una importación en curso
     // espera a que termine (se llama desde otro hilo).
+    // batch: las de un mismo álbum o playlist van al mismo lote (se deshacen juntas). Si apunta
+    // a 0, se crea el lote (con batchFiles canciones) y se deja ahí su número.
     struct DownloadImport { ImportResult result = ImportResult::Failed; int trackId = -1; };
-    DownloadImport importDownloaded(const juce::File& file, const juce::String& batchSource, const juce::String& isrc);
+    DownloadImport importDownloaded(const juce::File& file, const juce::String& batchSource, const juce::String& isrc,
+                                    int* batch = nullptr, int batchFiles = 1);
 
     //==========================================================================
     // Audios temporales (CategoryRole::Temporaries): un saludo, un mensaje, una nota de voz, un

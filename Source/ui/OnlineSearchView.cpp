@@ -6,17 +6,50 @@
 #include "../library/TrackNaming.h"
 
 namespace {
-    enum Columns { colTitle = 1, colArtist, colAlbum, colLength, colOwned };
+    enum Columns {
+        colTitle = 1, colArtist, colAlbum, colLength, colOwned,                   // canciones
+        colAlbumName = 11, colAlbumArtist, colAlbumType, colAlbumTracks,           // álbumes
+        colCheck = 21, colNumber, colItemTitle, colItemArtist, colItemLength, colItemState  // una lista
+    };
     constexpr int padding = 16, detailWidth = 440, coverSize = 112, videoRowHeight = 52;
+    constexpr int listHeaderHeight = 64, listBarHeight = 38, listCoverSize = 56;
     constexpr int resolveDelayMs = 350;  // al recorrer la lista con las flechas, solo se pide la que queda
 
     juce::String dot() { return juce::String::fromUTF8("  \xc2\xb7  "); }
     juce::String str(const std::string& s) { return juce::String::fromUTF8(s.c_str()); }
+
+    void styleSegment(juce::TextButton& b, int edges) {
+        b.getProperties().set("toggleStyle", "soft");
+        b.setConnectedEdges(edges);
+    }
+
+    void drawCover(juce::Graphics& g, const juce::Image& image, juce::Rectangle<float> area, float radius, const juce::String& icon) {
+        auto& t = ThemeManager::getInstance();
+        if (image.isValid()) {
+            juce::Graphics::ScopedSaveState state(g);
+            juce::Path clip;
+            clip.addRoundedRectangle(area, radius);
+            g.reduceClipRegion(clip);
+            g.drawImage(image, area, juce::RectanglePlacement::fillDestination);
+        } else {
+            g.setColour(t.getRaisedColour());
+            g.fillRoundedRectangle(area, radius);
+            const float s = juce::jmin(40.0f, area.getWidth() * 0.4f);
+            UiStyle::drawIcon(g, icon, area.withSizeKeepingCentre(s, s), t.getMutedTextColour());
+        }
+    }
 }
 
 OnlineSearchView::OnlineSearchView(MusicLibrary& lib, SongDownloader* songDownloader, HttpTransport::Transport transport)
     : library(lib), downloader(songDownloader), searcher(std::move(transport), LanguageManager::getInstance().getCurrentLanguage())
 {
+    for (auto* b : { &songsModeButton, &albumsModeButton }) addAndMakeVisible(*b);
+    styleSegment(songsModeButton, juce::Button::ConnectedOnRight);
+    styleSegment(albumsModeButton, juce::Button::ConnectedOnLeft);
+    songsModeButton.setToggleState(true, juce::dontSendNotification);
+    songsModeButton.onClick = [this] { setAlbumMode(false); };
+    albumsModeButton.onClick = [this] { setAlbumMode(true); };
+
     addAndMakeVisible(searchBox);
     searchBox.setIndents(34, 0);
     searchBox.setJustification(juce::Justification::centredLeft);
@@ -32,12 +65,7 @@ OnlineSearchView::OnlineSearchView(MusicLibrary& lib, SongDownloader* songDownlo
     table.setModel(this);
     UiStyle::styleTable(table);
     table.setRowHeight(30);
-    auto& header = table.getHeader();
-    header.addColumn("", colTitle, 220, 120, -1, juce::TableHeaderComponent::notSortable);
-    header.addColumn("", colArtist, 160, 90, -1, juce::TableHeaderComponent::notSortable);
-    header.addColumn("", colAlbum, 160, 80, -1, juce::TableHeaderComponent::notSortable);
-    header.addColumn("", colLength, 70, 60, 80, juce::TableHeaderComponent::notResizableOrSortable);
-    header.addColumn("", colOwned, 120, 100, 140, juce::TableHeaderComponent::notResizableOrSortable);
+    configureColumns();
 
     addAndMakeVisible(videoList);
     videoList.setModel(&videoModel);
@@ -49,7 +77,9 @@ OnlineSearchView::OnlineSearchView(MusicLibrary& lib, SongDownloader* songDownlo
     linkField.setIndents(10, 0);
     linkField.setJustification(juce::Justification::centredLeft);
 
-    for (auto* b : { &downloadButton, &copyButton, &youTubeButton, &musicButton, &deezerButton, &spotifyButton, &searchYouTubeButton })
+    for (auto* b : { &downloadButton, &copyButton, &youTubeButton, &musicButton, &deezerButton, &spotifyButton, &searchYouTubeButton,
+                     &albumOpenButton, &albumDeezerButton, &backButton, &checkAllButton, &checkNoneButton, &listCancelButton,
+                     &listDownloadButton })
         addChildComponent(*b);
     UiStyle::setVariant(downloadButton, "primary");
     UiStyle::setIcon(downloadButton, "import");
@@ -64,11 +94,35 @@ OnlineSearchView::OnlineSearchView(MusicLibrary& lib, SongDownloader* songDownlo
         if (chosenVideo >= 0) External::openUrl(SongSearch::youTubeMusicUrl(links.videos[(size_t) chosenVideo].id));
     };
     deezerButton.onClick = [this] {
-        if (hasLinks) External::openUrl(links.track.link.isNotEmpty() ? links.track.link
-                                                                       : "https://www.deezer.com/track/" + juce::String(links.track.id));
+        if (hasLinks && links.track.id > 0)
+            External::openUrl(links.track.link.isNotEmpty() ? links.track.link : "https://www.deezer.com/track/" + juce::String(links.track.id));
     };
     spotifyButton.onClick = [this] { if (hasLinks) External::openUrl(SongSearch::spotifySearchUrl(links.track)); };
     searchYouTubeButton.onClick = [this] { if (hasLinks) External::openUrl(SongSearch::youTubeSearchPageUrl(links.track)); };
+
+    // Álbumes: abrir el elegido (sus canciones) o verlo en Deezer.
+    UiStyle::setVariant(albumOpenButton, "primary");
+    UiStyle::setIcon(albumOpenButton, "list");
+    albumOpenButton.onClick = [this] { openAlbum(detailRow); };
+    albumDeezerButton.onClick = [this] {
+        if (page == Page::Albums && detailRow >= 0 && detailRow < (int) albumResults.albums.size()) {
+            const auto& a = albumResults.albums[(size_t) detailRow];
+            External::openUrl(a.link.isNotEmpty() ? a.link : "https://www.deezer.com/album/" + juce::String(a.id));
+        }
+    };
+
+    // Una lista: volver, marcar todas o ninguna, descargar las marcadas, cancelar las que faltan.
+    UiStyle::setVariant(backButton, "ghost");
+    UiStyle::setIcon(backButton, "chevron-left");
+    backButton.onClick = [this] { closeList(); };
+    for (auto* b : { &checkAllButton, &checkNoneButton, &listCancelButton }) UiStyle::setVariant(*b, "ghost");
+    checkAllButton.onClick = [this] { checkAll(true); };
+    checkNoneButton.onClick = [this] { checkAll(false); };
+    UiStyle::setVariant(listDownloadButton, "primary");
+    UiStyle::setIcon(listDownloadButton, "import");
+    listDownloadButton.onClick = [this] { downloadList(); };
+    UiStyle::setIcon(listCancelButton, "close");
+    listCancelButton.onClick = [this] { if (downloader != nullptr && listGroupId > 0) downloader->cancelGroup(listGroupId); };
 
     addAndMakeVisible(closeButton);
     UiStyle::setVariant(closeButton, "ghost");
@@ -83,6 +137,11 @@ OnlineSearchView::OnlineSearchView(MusicLibrary& lib, SongDownloader* songDownlo
     searcher.addChangeListener(this);
     if (downloader != nullptr) {
         downloader->addChangeListener(this);
+        // Las listas de YouTube se leen con el yt-dlp de las descargas.
+        searcher.setListReader([d = downloader](const juce::String& url, const ProcessRunner::LineCallback& onLine,
+                                                const ProcessRunner::StopCheck& shouldStop) {
+            return d->readList(url, onLine, shouldStop);
+        });
         ticker.tick = [this] { refreshDownloads(); };
         ticker.startTimer(1000);
     }
@@ -108,14 +167,108 @@ void OnlineSearchView::search(const juce::String& query) {
     startSearch();
 }
 
+void OnlineSearchView::setAlbumMode(bool albums) {
+    albumMode = albums;
+    songsModeButton.setToggleState(!albums, juce::dontSendNotification);
+    albumsModeButton.setToggleState(albums, juce::dontSendNotification);
+    lookAndFeelChanged();  // el texto de ayuda del buscador
+    // Con algo escrito, se busca en el otro modo; si no, se muestra lo último de ese modo.
+    if (searchBox.getText().trim().isNotEmpty() && SongLists::parseLink(searchBox.getText()).kind == SongLists::Link::Kind::None) {
+        const auto query = searchBox.getText().trim();
+        const bool already = albums ? albumResults.query == query : results.query == query;
+        if (!already) {
+            startSearch();
+            return;
+        }
+    }
+    if (page != Page::List) showPage(albums ? Page::Albums : Page::Songs);
+    searchBox.grabKeyboardFocus();
+}
+
 void OnlineSearchView::startSearch() {
     const auto query = searchBox.getText().trim();
     if (query.isEmpty()) {
         searchBox.grabKeyboardFocus();
         return;
     }
-    searcher.search(query);
+    // Un enlace de un álbum o una playlist se abre; un texto se busca.
+    const auto link = SongLists::parseLink(query);
+    if (link.kind != SongLists::Link::Kind::None) {
+        openLink(link);
+        return;
+    }
+    if (albumMode) {
+        searcher.searchAlbums(query);
+        albumResults.working = true;
+        showPage(Page::Albums);
+    } else {
+        searcher.search(query);
+        results.working = true;
+        showPage(Page::Songs);
+    }
     repaint();
+}
+
+void OnlineSearchView::showPage(Page newPage) {
+    if (page == Page::List && newPage != Page::List) {
+        searcher.closeList();  // deja de buscar los de la lista (lo que ya está en la fila sigue)
+        list = searcher.getList();
+    }
+    const bool changed = page != newPage;
+    page = newPage;
+    if (changed) {
+        configureColumns();
+        detailRow = -1;
+        hasLinks = false;
+        chosenVideo = -1;
+        links = {};
+    }
+    switch (page) {
+        case Page::Songs:  if (changed) showResults(); break;
+        case Page::Albums: if (changed) showAlbumResults(); break;
+        case Page::List:   showList(); break;
+    }
+    refreshListBar();
+    refreshButtons();
+}
+
+void OnlineSearchView::configureColumns() {
+    auto& header = table.getHeader();
+    header.removeAllColumns();
+    const int fixed = juce::TableHeaderComponent::notResizableOrSortable;
+    const int flexible = juce::TableHeaderComponent::notSortable;
+    switch (page) {
+        case Page::Songs:
+            header.addColumn(TRANS("header_title"), colTitle, 220, 120, -1, flexible);
+            header.addColumn(TRANS("header_artist"), colArtist, 160, 90, -1, flexible);
+            header.addColumn(TRANS("online_search_col_album"), colAlbum, 160, 80, -1, flexible);
+            header.addColumn(TRANS("header_length"), colLength, 70, 60, 80, fixed);
+            header.addColumn(TRANS("online_search_col_owned"), colOwned, 120, 100, 140, fixed);
+            break;
+        case Page::Albums:
+            header.addColumn(TRANS("online_album_col_album"), colAlbumName, 240, 120, -1, flexible);
+            header.addColumn(TRANS("header_artist"), colAlbumArtist, 180, 90, -1, flexible);
+            header.addColumn(TRANS("online_album_col_type"), colAlbumType, 110, 90, 130, fixed);
+            header.addColumn(TRANS("online_album_col_tracks"), colAlbumTracks, 90, 70, 110, fixed);
+            break;
+        case Page::List:
+            header.addColumn({}, colCheck, 36, 36, 36, fixed);
+            header.addColumn("#", colNumber, 40, 40, 48, fixed);
+            header.addColumn(TRANS("header_title"), colItemTitle, 220, 110, -1, flexible);
+            header.addColumn(TRANS("header_artist"), colItemArtist, 160, 80, -1, flexible);
+            header.addColumn(TRANS("header_length"), colItemLength, 84, 84, 84, fixed);
+            header.addColumn(TRANS("online_list_col_state"), colItemState, 130, 110, 150, fixed);
+            break;
+    }
+    table.updateContent();
+}
+
+void OnlineSearchView::refreshLibraryKeys() {
+    // Las claves de la biblioteca, para marcar lo que ya está (se recargan si cambió).
+    if (library.getCatalogVersion() != libraryKeysVersion) {
+        libraryKeysVersion = library.getCatalogVersion();
+        libraryKeys = library.withDatabase([](Database& db) { return db.getMusicKeys(); });
+    }
 }
 
 void OnlineSearchView::changeListenerCallback(juce::ChangeBroadcaster* source) {
@@ -126,20 +279,32 @@ void OnlineSearchView::changeListenerCallback(juce::ChangeBroadcaster* source) {
     const auto latest = searcher.getResults();
     if (latest.generation != results.generation) {
         results = latest;
-        showResults();
+        if (page == Page::Songs) showResults();
     } else if (latest.working != results.working) {
         results.working = latest.working;
         repaint();
     }
+
+    const auto latestAlbums = searcher.getAlbumResults();
+    if (latestAlbums.generation != albumResults.generation) {
+        albumResults = latestAlbums;
+        if (page == Page::Albums) showAlbumResults();
+    } else if (latestAlbums.working != albumResults.working) {
+        albumResults.working = latestAlbums.working;
+        repaint();
+    }
+
+    const auto latestList = searcher.getList();
+    if (latestList.generation != list.generation || latestList.revision != list.revision) {
+        list = latestList;
+        if (page == Page::List) showList();
+    }
     refreshLinks();
+    repaint();  // una carátula que llegó
 }
 
 void OnlineSearchView::showResults() {
-    // Las claves de la biblioteca, para marcar lo que ya está (se recargan si cambió).
-    if (library.getCatalogVersion() != libraryKeysVersion) {
-        libraryKeysVersion = library.getCatalogVersion();
-        libraryKeys = library.withDatabase([](Database& db) { return db.getMusicKeys(); });
-    }
+    refreshLibraryKeys();
     ownedIds.clear();
     for (const auto& t : results.tracks) ownedIds.push_back(SongSearch::findInLibrary(t, libraryKeys));
 
@@ -153,37 +318,92 @@ void OnlineSearchView::showResults() {
     repaint();
 }
 
+void OnlineSearchView::showAlbumResults() {
+    detailRow = -1;
+    table.updateContent();
+    table.deselectAllRows();
+    if (!albumResults.albums.empty()) table.selectRow(0);
+    else showDetail(-1);
+    repaint();
+}
+
+void OnlineSearchView::showList() {
+    // Las marcas se conservan mientras sea la misma lista.
+    if (listChecks.size() != list.items.size()) listChecks.resize(list.items.size(), -1);
+    table.updateContent();
+    if (detailRow >= (int) list.items.size()) showDetail(-1);
+    table.repaint();
+    refreshListBar();
+    resized();
+    repaint();
+}
+
+const SongSearch::Track* OnlineSearchView::trackAt(int row) const {
+    if (row < 0) return nullptr;
+    if (page == Page::Songs && row < (int) results.tracks.size()) return &results.tracks[(size_t) row];
+    if (page == Page::List && row < (int) list.items.size()) return &list.items[(size_t) row].track;
+    return nullptr;
+}
+
+int OnlineSearchView::ownedAt(int row) const {
+    if (row < 0) return -1;
+    if (page == Page::Songs) return row < (int) ownedIds.size() ? ownedIds[(size_t) row] : -1;
+    if (page == Page::List) return row < (int) list.items.size() ? list.items[(size_t) row].ownedId : -1;
+    return -1;
+}
+
+bool OnlineSearchView::isYouTubeItem(int row) const {
+    return page == Page::List && list.source == SongSearcher::List::Source::YouTube && row >= 0 && row < (int) list.items.size();
+}
+
 void OnlineSearchView::showDetail(int row) {
-    detailRow = row >= 0 && row < (int) results.tracks.size() ? row : -1;
+    detailRow = row;
     hasLinks = false;
     chosenVideo = -1;
     links = {};
-    if (detailRow >= 0) {
-        links.track = results.tracks[(size_t) detailRow];
+    if (page == Page::Albums) {
+        if (row < 0 || row >= (int) albumResults.albums.size()) detailRow = -1;
+        else searcher.requestCover(albumResults.albums[(size_t) row].coverUrl);
+    } else if (const auto* t = trackAt(row)) {
+        links.track = *t;
         hasLinks = true;
         // Se pide un momento después: si se recorre la lista con las flechas, no se pide cada una.
-        startTimer(resolveDelayMs);
+        if (!isYouTubeItem(row)) startTimer(resolveDelayMs);
+    } else {
+        detailRow = -1;
     }
     refreshLinks();
 }
 
 void OnlineSearchView::timerCallback() {
     stopTimer();
-    if (detailRow >= 0 && detailRow < (int) results.tracks.size())
-        searcher.resolve(results.tracks[(size_t) detailRow]);
+    if (const auto* t = trackAt(detailRow); t != nullptr && !isYouTubeItem(detailRow))
+        searcher.resolve(*t);
     refreshLinks();
 }
 
 void OnlineSearchView::refreshLinks() {
-    if (detailRow >= 0) {
-        const auto id = results.tracks[(size_t) detailRow].id;
-        SongSearcher::Links latest;
-        if (searcher.getLinks(id, latest)) {
-            links = latest;
-            // El mejor, salvo que el operador haya elegido otro para esta canción.
-            if (chosenForTrack != id || chosenVideo >= (int) links.videos.size())
-                chosenVideo = links.videos.empty() ? -1 : 0;
+    if (page != Page::Albums && detailRow >= 0) {
+        if (isYouTubeItem(detailRow)) {
+            // Una lista de YouTube: su video es el elegido.
+            const auto& item = list.items[(size_t) detailRow];
+            links.track = item.track;
+            links.videos = { item.video };
+            links.state = SongSearcher::Links::State::Done;
+            links.error = {};
+            searcher.requestCover(item.track.coverUrl);
+            links.cover = searcher.getCover(item.track.coverUrl);
+        } else if (const auto* t = trackAt(detailRow)) {
+            SongSearcher::Links latest;
+            if (searcher.getLinks(t->id, latest)) links = latest;
         }
+        // Sin carátula propia (un video sin datos de Deezer), la de la lista.
+        if (!links.cover.isValid() && page == Page::List) links.cover = searcher.getCover(list.coverUrl);
+        // El mejor, salvo que el operador haya elegido otro para esta canción.
+        chosenVideo = links.videos.empty() ? -1 : 0;
+        if (const auto it = chosenVideos.find(links.track.id); it != chosenVideos.end())
+            for (size_t i = 0; i < links.videos.size(); ++i)
+                if (links.videos[i].id == it->second) chosenVideo = (int) i;
     }
     videoList.updateContent();
     if (chosenVideo >= 0) videoList.selectRow(chosenVideo, false, true);
@@ -195,7 +415,11 @@ void OnlineSearchView::refreshLinks() {
 void OnlineSearchView::chooseVideo(int index) {
     if (!hasLinks || index < 0 || index >= (int) links.videos.size() || index == chosenVideo) return;
     chosenVideo = index;
-    chosenForTrack = links.track.id;
+    chosenVideos[links.track.id] = links.videos[(size_t) index].id;
+    if (page == Page::List) {
+        table.repaint();
+        refreshListBar();
+    }
     refreshButtons();
 }
 
@@ -205,23 +429,30 @@ juce::String OnlineSearchView::chosenLink() const {
 }
 
 void OnlineSearchView::refreshButtons() {
+    const bool albums = page == Page::Albums;
     const bool video = chosenLink().isNotEmpty();
     const bool done = hasLinks && links.state != SongSearcher::Links::State::Pending;
     if (linkField.getText() != chosenLink()) {
         linkField.setText(chosenLink(), false);
         linkField.setCaretPosition(0);  // que se vea desde "https://"
     }
-    linkField.setVisible(hasLinks);
+    const bool songDetail = hasLinks && !albums;
+    linkField.setVisible(songDetail);
+    videoList.setVisible(!albums);
     for (auto* b : { &copyButton, &youTubeButton, &musicButton }) {
-        b->setVisible(hasLinks);
+        b->setVisible(songDetail);
         b->setEnabled(video);
     }
-    deezerButton.setVisible(hasLinks);
-    spotifyButton.setVisible(hasLinks);
-    searchYouTubeButton.setVisible(done && links.videos.empty());
+    deezerButton.setVisible(songDetail);
+    deezerButton.setEnabled(links.track.id > 0);  // una canción de YouTube sin datos de Deezer no está allá
+    spotifyButton.setVisible(songDetail);
+    searchYouTubeButton.setVisible(songDetail && done && links.videos.empty());
+    albumOpenButton.setVisible(albums && detailRow >= 0);
+    albumDeezerButton.setVisible(albums && detailRow >= 0);
 
-    // Descargar, o lo que corresponde según cómo va la descarga de esta canción.
-    downloadButton.setVisible(hasLinks && downloader != nullptr);
+    // Descargar, o lo que corresponde según cómo va la descarga de esta canción. En una lista,
+    // se descarga con las casillas.
+    downloadButton.setVisible(songDetail && page == Page::Songs && downloader != nullptr);
     if (downloadButton.isVisible()) {
         const auto job = currentJob();
         auto text = TRANS("online_download_btn");
@@ -283,15 +514,326 @@ void OnlineSearchView::copyLink() {
 void OnlineSearchView::flash(const juce::String& message, juce::Colour colour) {
     footerMessage = message;
     footerColour = colour;
-    footerUntil = juce::Time::getMillisecondCounter() + 5000;
+    footerUntil = juce::Time::getMillisecondCounter() + 6000;
     repaint(footerArea);
     juce::Component::SafePointer<OnlineSearchView> safe(this);
-    juce::Timer::callAfterDelay(5100, [safe] {
+    juce::Timer::callAfterDelay(6100, [safe] {
         if (safe != nullptr && juce::Time::getMillisecondCounter() >= safe->footerUntil) {
             safe->footerMessage = {};
             safe->repaint(safe->footerArea);
         }
     });
+}
+
+//==============================================================================
+// Álbumes y listas
+
+void OnlineSearchView::openAlbum(int row) {
+    if (row < 0 || row >= (int) albumResults.albums.size()) return;
+    refreshLibraryKeys();
+    pageBeforeList = Page::Albums;
+    listChecks.clear();
+    listGroupId = 0;
+    searcher.openAlbum(albumResults.albums[(size_t) row], libraryKeys);
+    list = searcher.getList();
+    showPage(Page::List);
+}
+
+void OnlineSearchView::openLink(const SongLists::Link& link) {
+    auto& t = ThemeManager::getInstance();
+    using K = SongLists::Link::Kind;
+    switch (link.kind) {
+        case K::Spotify:     flash(TRANS("online_link_spotify"), t.getWarningColour()); return;
+        case K::DeezerShort: flash(TRANS("online_link_deezer_short"), t.getWarningColour()); return;
+        case K::Other:       flash(TRANS("online_link_other"), t.getWarningColour()); return;
+        case K::None:        return;
+        case K::DeezerAlbum:
+        case K::DeezerPlaylist:
+        case K::YouTubeList: break;
+    }
+
+    // Una lista de YouTube se lee con yt-dlp: si falta, primero se instala.
+    if (link.kind == K::YouTubeList) {
+        if (downloader == nullptr) {
+            flash(TRANS("online_list_error_tools"), t.getWarningColour());
+            return;
+        }
+        const auto status = downloader->getStatus();
+        if (status.installing) {
+            pendingLink = link;
+            flash(TRANS("online_list_waiting_tools"), t.getSecondaryTextColour());
+            return;
+        }
+        if (const auto missing = downloader->getMissingTools(); !missing.empty()) {
+            juce::StringArray names;
+            for (const auto& a : missing) names.add(a.name);
+            juce::Component::SafePointer<OnlineSearchView> safe(this);
+            juce::AlertWindow::showOkCancelBox(juce::AlertWindow::QuestionIcon, TRANS("online_tools_title"),
+                TRANS("online_tools_text").replace("%1", names.joinIntoString(", "))
+                                          .replace("%2", juce::String(DownloadTools::totalMegabytes(missing)))
+                                          .replace("%3", DownloadTools::defaultFolder().getFullPathName()),
+                TRANS("online_tools_install"), TRANS("cancel"), this,
+                juce::ModalCallbackFunction::create([safe, link](int answer) {
+                    if (safe == nullptr || answer != 1) return;
+                    safe->pendingLink = link;
+                    safe->downloader->installTools();
+                }));
+            return;
+        }
+    }
+
+    refreshLibraryKeys();
+    if (page != Page::List) pageBeforeList = page;
+    listChecks.clear();
+    listGroupId = 0;
+    searcher.openLink(link, libraryKeys);
+    list = searcher.getList();
+    if (page == Page::List) {
+        detailRow = -1;
+        hasLinks = false;
+        links = {};
+        table.deselectAllRows();
+    }
+    showPage(Page::List);
+}
+
+void OnlineSearchView::closeList() {
+    showPage(pageBeforeList == Page::Albums ? Page::Albums : Page::Songs);
+}
+
+bool OnlineSearchView::canCheck(int index) const {
+    if (index < 0 || index >= (int) list.items.size()) return false;
+    const auto& item = list.items[(size_t) index];
+    if (list.source == SongSearcher::List::Source::YouTube) return item.available;
+    // De Deezer: si YouTube no la tiene, no hay qué bajar.
+    SongSearcher::Links known;
+    return !(searcher.getLinks(item.track.id, known) && known.state == SongSearcher::Links::State::Done && known.videos.empty());
+}
+
+bool OnlineSearchView::isChecked(int index) const {
+    if (!canCheck(index)) return false;
+    if (index < (int) listChecks.size() && listChecks[(size_t) index] >= 0) return listChecks[(size_t) index] == 1;
+    // Lo sugerido: lo que no está en la biblioteca y (de Deezer) cuyo video coincide bien o
+    // todavía no se buscó (se buscará a su turno y se baja solo si coincide).
+    const auto& item = list.items[(size_t) index];
+    if (item.ownedId >= 0) return false;
+    if (list.source == SongSearcher::List::Source::YouTube) return true;
+    SongSearcher::Links known;
+    if (searcher.getLinks(item.track.id, known) && known.state != SongSearcher::Links::State::Pending) {
+        if (chosenVideos.count(item.track.id) > 0) return true;
+        return !known.videos.empty() && known.videos.front().score >= SongSearch::goodMatch;
+    }
+    return item.state != SongSearcher::ListItem::State::Error;
+}
+
+void OnlineSearchView::toggleChecked(int index) {
+    if (!canCheck(index)) return;
+    if (listChecks.size() != list.items.size()) listChecks.resize(list.items.size(), -1);
+    listChecks[(size_t) index] = isChecked(index) ? 0 : 1;
+    table.repaintRow(index);
+    refreshListBar();
+}
+
+void OnlineSearchView::checkAll(bool checked) {
+    listChecks.assign(list.items.size(), checked ? 1 : 0);
+    table.repaint();
+    refreshListBar();
+}
+
+SongSearch::Video OnlineSearchView::videoForItem(int index) const {
+    if (index < 0 || index >= (int) list.items.size()) return {};
+    const auto& item = list.items[(size_t) index];
+    if (list.source == SongSearcher::List::Source::YouTube) return item.video;
+    SongSearcher::Links known;
+    if (searcher.getLinks(item.track.id, known) && !known.videos.empty()) {
+        if (const auto it = chosenVideos.find(item.track.id); it != chosenVideos.end())
+            for (const auto& v : known.videos)
+                if (v.id == it->second) return v;
+        return known.videos.front();
+    }
+    return {};  // se busca a su turno
+}
+
+std::vector<int> OnlineSearchView::itemsToDownload() const {
+    std::vector<int> indices;
+    // Una lista de YouTube se baja cuando ya se buscaron sus datos en Deezer (es rápido).
+    if (list.source == SongSearcher::List::Source::YouTube && list.state != SongSearcher::List::State::Done) return indices;
+    for (int i = 0; i < (int) list.items.size(); ++i) {
+        if (!isChecked(i)) continue;
+        if (downloader != nullptr)
+            if (const auto job = downloader->jobForTrack(list.items[(size_t) i].track.id);
+                job.has_value() && job->state != SongDownloader::State::Failed && job->state != SongDownloader::State::Cancelled)
+                continue;  // ya está en la fila o ya se bajó
+        indices.push_back(i);
+    }
+    return indices;
+}
+
+juce::String OnlineSearchView::listName() const {
+    if (list.source == SongSearcher::List::Source::DeezerAlbum && list.owner.isNotEmpty())
+        return list.owner + " - " + list.title;
+    return TRANS("online_list_group_playlist").replace("%1", list.title);
+}
+
+void OnlineSearchView::downloadList() {
+    confirmListDownload(0);
+}
+
+void OnlineSearchView::confirmListDownload(int step) {
+    if (downloader == nullptr || page != Page::List) return;
+    const auto indices = itemsToDownload();
+    if (indices.empty()) return;
+    juce::Component::SafePointer<OnlineSearchView> safe(this);
+    auto ask = [this, safe](juce::MessageBoxIconType icon, const juce::String& title, const juce::String& text,
+                            const juce::String& ok, const std::function<void()>& onOk) {
+        juce::AlertWindow::showOkCancelBox(icon, title, text, ok, TRANS("cancel"), this,
+            juce::ModalCallbackFunction::create([safe, onOk](int answer) { if (safe != nullptr && answer == 1) onOk(); }));
+    };
+
+    // 1. El aviso de derechos y términos de uso, una vez por emisora.
+    if (step <= 0 && !downloader->isAcknowledged()) {
+        ask(juce::AlertWindow::WarningIcon, TRANS("online_download_notice_title"), TRANS("online_download_notice"),
+            TRANS("online_download_notice_ok"), [safe] { safe->downloader->acknowledge(); safe->confirmListDownload(1); });
+        return;
+    }
+    // 2. Las herramientas, si faltan: se instalan y las canciones esperan su turno.
+    if (step <= 1) {
+        const auto missing = downloader->getMissingTools();
+        if (!missing.empty() && !downloader->getStatus().installing) {
+            juce::StringArray names;
+            for (const auto& a : missing) names.add(a.name);
+            ask(juce::AlertWindow::QuestionIcon, TRANS("online_tools_title"),
+                TRANS("online_tools_text").replace("%1", names.joinIntoString(", "))
+                                          .replace("%2", juce::String(DownloadTools::totalMegabytes(missing)))
+                                          .replace("%3", DownloadTools::defaultFolder().getFullPathName()),
+                TRANS("online_tools_install"), [safe] { safe->downloader->installTools(); safe->confirmListDownload(2); });
+            return;
+        }
+    }
+    // 3. Muchas canciones: cuánto van a tardar (el ritmo de YouTube no se puede apurar).
+    if (step <= 2 && (int) indices.size() > SongDownload::perHour) {
+        ask(juce::AlertWindow::InfoIcon, TRANS("online_list_long_title"),
+            TRANS("online_list_long").replace("%1", juce::String((int) indices.size()))
+                                     .replace("%2", UiStyle::formatLongDuration(SongLists::estimateSeconds((int) indices.size())))
+                                     .replace("%3", juce::String(SongDownload::perHour)),
+            TRANS("online_list_download").replace("%1", juce::String((int) indices.size())),
+            [safe] { safe->confirmListDownload(3); });
+        return;
+    }
+
+    // Todas al mismo grupo: entran a la biblioteca en un solo lote.
+    if (listGroupId <= 0 || !downloader->getGroup(listGroupId).has_value())
+        listGroupId = downloader->startGroup(listName());
+    int added = 0;
+    for (const int i : indices) {
+        auto track = list.items[(size_t) i].track;
+        SongSearcher::Links known;
+        if (searcher.getLinks(track.id, known) && known.state == SongSearcher::Links::State::Done && known.track.id == track.id) {
+            // Con el detalle de Deezer (año, invitados) si ya se pidió.
+            const int position = track.position;
+            track = known.track;
+            track.position = position;
+        }
+        if (downloader->enqueue(track, videoForItem(i), listGroupId) > 0) ++added;
+    }
+    if (added > 0)
+        flash(TRANS("online_list_queued").replace("%1", juce::String(added)), ThemeManager::getInstance().getSuccessColour());
+    refreshDownloads();
+}
+
+juce::String OnlineSearchView::listStatusText() const {
+    using S = SongSearcher::List::State;
+    const int n = (int) list.items.size();
+    switch (list.state) {
+        case S::None:    return {};
+        case S::Loading: return TRANS("online_list_loading");
+        case S::Error:   return TRANS("online_list_error").replace("%1", errorText(list.error));
+        case S::Matching:
+            if (list.error == "youtube_wait") return TRANS("online_list_youtube_wait");
+            return TRANS(list.source == SongSearcher::List::Source::YouTube ? "online_list_matching_deezer" : "online_list_matching_youtube")
+                       .replace("%1", juce::String(list.checked)).replace("%2", juce::String(n));
+        case S::Done:
+            if (list.error == "youtube_wait") return TRANS("online_list_youtube_wait");
+            if (list.total > n) return TRANS("online_list_truncated").replace("%1", juce::String(list.total)).replace("%2", juce::String(n));
+            return {};
+    }
+    return {};
+}
+
+juce::String OnlineSearchView::listSummaryText() const {
+    juce::StringArray parts;
+    // Cómo va lo que ya se mandó a la fila.
+    if (downloader != nullptr && listGroupId > 0) {
+        int queued = 0, done = 0, failed = 0;
+        for (const auto& j : downloader->getJobs(SongDownloader::Kind::Song)) {
+            if (j.groupId != listGroupId) continue;
+            if (j.state == SongDownloader::State::Done || j.state == SongDownloader::State::Duplicate) ++done;
+            else if (j.state == SongDownloader::State::Failed) ++failed;
+            else if (!j.isFinished()) ++queued;
+        }
+        if (queued > 0) parts.add(TRANS("online_list_in_queue").replace("%1", juce::String(queued)));
+        if (done > 0) parts.add(TRANS("online_list_done").replace("%1", juce::String(done)));
+        if (failed > 0) parts.add(TRANS("online_list_failed").replace("%1", juce::String(failed)));
+    }
+    const int n = (int) itemsToDownload().size();
+    if (n > 0)
+        parts.add(TRANS(n == 1 ? "online_list_checked_one" : "online_list_checked").replace("%1", juce::String(n))
+                  + ", " + TRANS("online_list_about").replace("%1", UiStyle::formatLongDuration(SongLists::estimateSeconds(n))));
+    else if (parts.isEmpty() && !list.items.empty())
+        parts.add(TRANS("online_list_none_checked"));
+    return parts.joinIntoString(dot());
+}
+
+juce::String OnlineSearchView::itemChip(int index, juce::Colour& colour) const {
+    auto& t = ThemeManager::getInstance();
+    const auto& item = list.items[(size_t) index];
+    if (downloader != nullptr)
+        if (const auto job = downloader->jobForTrack(item.track.id); job.has_value())
+            if (const auto text = jobChip(*job, colour); text.isNotEmpty()) return text;
+    if (item.ownedId >= 0) {
+        colour = t.getSuccessColour();
+        return TRANS("online_search_owned_chip");
+    }
+    colour = t.getMutedTextColour();
+    if (list.source == SongSearcher::List::Source::YouTube) {
+        if (!item.available) return TRANS("online_list_unavailable");
+        if (item.state == SongSearcher::ListItem::State::Pending) return TRANS("online_list_reading");
+        if (item.fromDeezer) {
+            colour = t.getSuccessColour();
+            return TRANS("online_list_data_deezer");
+        }
+        return TRANS("online_list_data_video");
+    }
+    SongSearcher::Links known;
+    if (!searcher.getLinks(item.track.id, known) || known.state == SongSearcher::Links::State::Pending)
+        return item.state == SongSearcher::ListItem::State::Error ? TRANS("online_list_search_error") : TRANS("online_list_to_search");
+    if (known.videos.empty())
+        return known.error.isNotEmpty() ? TRANS("online_list_search_error") : TRANS("online_chip_no_match");
+    double score = known.videos.front().score;
+    if (const auto it = chosenVideos.find(item.track.id); it != chosenVideos.end())
+        for (const auto& v : known.videos)
+            if (v.id == it->second) score = v.score;
+    colour = matchColour(score);
+    return matchLabel(score);
+}
+
+void OnlineSearchView::refreshListBar() {
+    const bool onList = page == Page::List;
+    backButton.setVisible(onList);
+    checkAllButton.setVisible(onList && !list.items.empty());
+    checkNoneButton.setVisible(onList && !list.items.empty());
+    const int n = onList ? (int) itemsToDownload().size() : 0;
+    listDownloadButton.setVisible(onList && downloader != nullptr && !list.items.empty());
+    listDownloadButton.setEnabled(n > 0);
+    listDownloadButton.setButtonText(TRANS("online_list_download").replace("%1", juce::String(n)));
+    bool pending = false;
+    if (onList && downloader != nullptr && listGroupId > 0)
+        for (const auto& j : downloader->getJobs(SongDownloader::Kind::Song))
+            pending = pending || (j.groupId == listGroupId && !j.isFinished());
+    const bool layoutChanged = pending != listCancelButton.isVisible();
+    listCancelButton.setVisible(pending);
+    if (layoutChanged) resized();
+    repaint(tableArea.getUnion(listHeaderArea).getUnion(listSummaryArea));
 }
 
 //==============================================================================
@@ -350,7 +892,7 @@ void OnlineSearchView::confirmDownload(int step) {
         }
     }
     // 3. Ya la tiene la emisora.
-    const int owned = detailRow >= 0 && detailRow < (int) ownedIds.size() ? ownedIds[(size_t) detailRow] : -1;
+    const int owned = ownedAt(detailRow);
     if (step <= 2 && owned >= 0) {
         ask(juce::AlertWindow::QuestionIcon, TRANS("online_download_owned_title"), TRANS("online_download_owned"),
             TRANS("online_download_btn"), [safe] { safe->confirmDownload(3); });
@@ -382,6 +924,7 @@ juce::String OnlineSearchView::problemText(SongDownload::Problem problem, const 
         case P::Region:        return TRANS("online_problem_region");
         case P::Network:       return TRANS("online_problem_network");
         case P::Tools:         return TRANS("online_problem_tools");
+        case P::NoMatch:       return TRANS("online_problem_no_match");
         case P::Other:
             return detail == "import" ? TRANS("online_problem_import")
                                       : TRANS("online_problem_other").replace("%1", detail.substring(0, 140));
@@ -398,6 +941,7 @@ juce::String OnlineSearchView::jobChip(const SongDownloader::Job& job, juce::Col
             return TRANS("online_chip_queued");
         case SongDownloader::State::Downloading:
             colour = t.getHighlightColour();
+            if (job.video.id.isEmpty()) return TRANS("online_chip_searching");
             return job.progress >= 0.999 ? TRANS("online_chip_converting")
                                          : TRANS("online_chip_downloading").replace("%1", juce::String(juce::roundToInt(job.progress * 100)));
         case SongDownloader::State::Importing:
@@ -411,7 +955,7 @@ juce::String OnlineSearchView::jobChip(const SongDownloader::Job& job, juce::Col
             return TRANS("online_search_owned_chip");
         case SongDownloader::State::Failed:
             colour = t.getErrorColour();
-            return TRANS("online_chip_failed");
+            return job.problem == SongDownload::Problem::NoMatch ? TRANS("online_chip_no_match") : TRANS("online_chip_failed");
         case SongDownloader::State::Cancelled:
             break;
     }
@@ -424,6 +968,16 @@ void OnlineSearchView::refreshDownloads() {
     const auto s = downloader->getStatus();
     const auto jobs = downloader->getJobs(SongDownloader::Kind::Song);  // los enlaces de Temporales tienen su pestaña
     const auto now = juce::Time::getCurrentTime();
+
+    // Una lista de YouTube que esperaba a que se instalaran las herramientas.
+    if (pendingLink.has_value() && !s.installing) {
+        const auto link = *pendingLink;
+        pendingLink.reset();
+        if (s.toolsReady) {
+            openLink(link);
+            return;
+        }
+    }
 
     const SongDownloader::Job* active = nullptr;
     const SongDownloader::Job* lastFailed = nullptr;
@@ -457,14 +1011,29 @@ void OnlineSearchView::refreshDownloads() {
         const auto title = "\"" + TrackNaming::display(active->track.title) + "\"";
         if (active->state == SongDownloader::State::Importing)
             text = TRANS("online_download_status_importing").replace("%1", title);
+        else if (active->video.id.isEmpty())
+            text = TRANS("online_download_status_searching").replace("%1", title);
         else if (active->progress >= 0.999)
             text = TRANS("online_download_status_converting").replace("%1", title);
         else
             text = TRANS("online_download_status_downloading").replace("%1", title)
                                                               .replace("%2", juce::String(juce::roundToInt(active->progress * 100)));
+        // De un álbum o una playlist: cuál es de cuántas.
+        if (active->groupId > 0)
+            if (const auto group = downloader->getGroup(active->groupId); group.has_value()) {
+                int total = 0, position = 0;
+                for (const auto& j : jobs) {
+                    if (j.groupId != active->groupId || j.state == SongDownloader::State::Cancelled) continue;
+                    ++total;
+                    if (j.id == active->id) position = total;
+                }
+                text = TRANS("online_download_group").replace("%1", group->name).replace("%2", juce::String(position))
+                                                     .replace("%3", juce::String(total)) + dot() + text;
+            }
         text << queued;
         bar = true;
-        progress = active->state == SongDownloader::State::Downloading && active->progress < 0.999 ? active->progress : -1.0;
+        progress = active->state == SongDownloader::State::Downloading && active->progress < 0.999 && active->video.id.isNotEmpty()
+                 ? active->progress : -1.0;
         colour = t.getPrimaryTextColour();
         if (active->state == SongDownloader::State::Downloading) {
             action = TRANS("online_download_cancel_short");
@@ -503,12 +1072,23 @@ void OnlineSearchView::refreshDownloads() {
     downloadAction = act;
     table.repaint();
     if (layoutChanged) resized();
+    refreshListBar();
     refreshButtons();
 }
 
 bool OnlineSearchView::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress('c', juce::ModifierKeys::commandModifier, 0)) {
         copyLink();
+        return true;
+    }
+    // En una lista, la barra espaciadora marca o desmarca las elegidas.
+    if (page == Page::List && key == juce::KeyPress::spaceKey) {
+        const auto selected = table.getSelectedRows();
+        for (int i = 0; i < selected.size(); ++i) toggleChecked(selected[i]);
+        return selected.size() > 0;
+    }
+    if (page == Page::List && key == juce::KeyPress(juce::KeyPress::leftKey, juce::ModifierKeys::altModifier, 0)) {
+        closeList();
         return true;
     }
     return false;
@@ -520,10 +1100,21 @@ bool OnlineSearchView::keyPressed(const juce::KeyPress& key) {
 juce::String OnlineSearchView::errorText(const juce::String& code) const {
     if (code == "offline") return TRANS("online_search_offline");
     if (code == "youtube_wait") return TRANS("online_search_youtube_wait");
+    if (code == "tools") return TRANS("online_list_error_tools");
+    if (code == "empty") return TRANS("online_list_error_empty");
+    if (code == "private") return TRANS("online_list_error_private");
+    if (code == "unavailable" || code == "no data" || code == "http 404") return TRANS("online_list_error_unavailable");
     return code;
 }
 
 juce::String OnlineSearchView::statusText() const {
+    if (page == Page::Albums) {
+        if (albumResults.working) return TRANS("online_album_status_working");
+        if (albumResults.generation == 0 || albumResults.error.isNotEmpty()) return {};
+        const int n = (int) albumResults.albums.size();
+        return n == 1 ? TRANS("online_album_status_one") : TRANS("online_album_status_count").replace("%1", juce::String(n));
+    }
+    if (page == Page::List) return {};
     if (results.working) return TRANS("online_search_status_working");
     if (results.generation == 0 || results.error.isNotEmpty()) return {};
     const int n = (int) results.tracks.size();
@@ -550,10 +1141,24 @@ juce::String OnlineSearchView::kindLabel(const SongSearch::Video& video) const {
     }
 }
 
-//==============================================================================
-// Tabla de resultados
+juce::String OnlineSearchView::recordTypeLabel(const juce::String& type) const {
+    if (type == "single") return TRANS("online_album_type_single");
+    if (type == "ep") return TRANS("online_album_type_ep");
+    if (type == "compile") return TRANS("online_album_type_compile");
+    return TRANS("online_album_type_album");
+}
 
-int OnlineSearchView::getNumRows() { return (int) results.tracks.size(); }
+//==============================================================================
+// Tabla
+
+int OnlineSearchView::getNumRows() {
+    switch (page) {
+        case Page::Songs:  return (int) results.tracks.size();
+        case Page::Albums: return (int) albumResults.albums.size();
+        case Page::List:   return (int) list.items.size();
+    }
+    return 0;
+}
 
 void OnlineSearchView::paintRowBackground(juce::Graphics& g, int rowNumber, int, int height, bool rowIsSelected) {
     auto& t = ThemeManager::getInstance();
@@ -567,11 +1172,89 @@ void OnlineSearchView::paintRowBackground(juce::Graphics& g, int rowNumber, int,
 }
 
 void OnlineSearchView::paintCell(juce::Graphics& g, int rowNumber, int columnId, int width, int height, bool) {
-    if (rowNumber < 0 || rowNumber >= (int) results.tracks.size()) return;
+    if (rowNumber < 0 || rowNumber >= getNumRows()) return;
     auto& t = ThemeManager::getInstance();
-    const auto& track = results.tracks[(size_t) rowNumber];
     const auto area = juce::Rectangle<int>(width, height).reduced(8, 0);
+    auto chip = [&g, &area](juce::String text, juce::Colour colour) {
+        if (text.isEmpty()) return;
+        text = UiStyle::toUpper(text);
+        const float w = juce::jmin((float) area.getWidth(), UiStyle::getChipWidth(text, 22.0f));
+        UiStyle::drawChip(g, area.toFloat().removeFromLeft(w).withSizeKeepingCentre(w, 22.0f), text, colour.withAlpha(0.16f), colour);
+    };
 
+    if (page == Page::Albums) {
+        const auto& album = albumResults.albums[(size_t) rowNumber];
+        switch (columnId) {
+            case colAlbumName:
+                g.setColour(t.getPrimaryTextColour());
+                g.setFont(UiStyle::ui(14.0f));
+                g.drawText(album.title, area, juce::Justification::centredLeft, true);
+                break;
+            case colAlbumArtist:
+                g.setColour(t.getSecondaryTextColour());
+                g.setFont(UiStyle::ui(13.5f));
+                g.drawText(TrackNaming::display(album.artist), area, juce::Justification::centredLeft, true);
+                break;
+            case colAlbumType:
+                g.setColour(t.getMutedTextColour());
+                g.setFont(UiStyle::ui(13.0f));
+                g.drawText(recordTypeLabel(album.recordType), area, juce::Justification::centredLeft, true);
+                break;
+            case colAlbumTracks:
+                g.setColour(t.getSecondaryTextColour());
+                g.setFont(UiStyle::mono(12.5f));
+                g.drawText(album.tracks > 0 ? juce::String(album.tracks) : juce::String("-"), area, juce::Justification::centredRight, false);
+                break;
+            default: break;
+        }
+        return;
+    }
+
+    if (page == Page::List) {
+        const auto& item = list.items[(size_t) rowNumber];
+        const bool enabled = canCheck(rowNumber);
+        const auto dim = [enabled](juce::Colour c) { return enabled ? c : c.withMultipliedAlpha(0.5f); };
+        switch (columnId) {
+            case colCheck: {
+                const auto box = juce::Rectangle<float>((float) width, (float) height).withSizeKeepingCentre(18.0f, 18.0f);
+                getLookAndFeel().drawTickBox(g, table, box.getX(), box.getY(), box.getWidth(), box.getHeight(),
+                                             isChecked(rowNumber), enabled, false, false);
+                break;
+            }
+            case colNumber:
+                g.setColour(dim(t.getMutedTextColour()));
+                g.setFont(UiStyle::mono(12.0f));
+                g.drawText(juce::String(item.track.position > 0 ? item.track.position : rowNumber + 1), area,
+                           juce::Justification::centredRight, false);
+                break;
+            case colItemTitle:
+                g.setColour(dim(t.getPrimaryTextColour()));
+                g.setFont(UiStyle::ui(14.0f));
+                g.drawText(TrackNaming::display(item.track.title), area, juce::Justification::centredLeft, true);
+                break;
+            case colItemArtist:
+                g.setColour(dim(t.getSecondaryTextColour()));
+                g.setFont(UiStyle::ui(13.5f));
+                g.drawText(TrackNaming::display(item.track.artist), area, juce::Justification::centredLeft, true);
+                break;
+            case colItemLength:
+                g.setColour(dim(t.getSecondaryTextColour()));
+                g.setFont(UiStyle::mono(12.5f));
+                g.drawText(item.track.duration > 0 ? UiStyle::formatTime(item.track.duration) : juce::String("-"), area,
+                           juce::Justification::centredRight, false);
+                break;
+            case colItemState: {
+                juce::Colour colour;
+                const auto text = itemChip(rowNumber, colour);
+                chip(text, colour);
+                break;
+            }
+            default: break;
+        }
+        return;
+    }
+
+    const auto& track = results.tracks[(size_t) rowNumber];
     switch (columnId) {
         case colTitle:
             g.setColour(t.getPrimaryTextColour());
@@ -605,12 +1288,7 @@ void OnlineSearchView::paintCell(juce::Graphics& g, int rowNumber, int columnId,
                 text = TRANS("online_search_owned_chip");
                 colour = t.getSuccessColour();
             }
-            if (text.isNotEmpty()) {
-                text = UiStyle::toUpper(text);
-                const float w = juce::jmin((float) area.getWidth(), UiStyle::getChipWidth(text, 22.0f));
-                UiStyle::drawChip(g, area.toFloat().removeFromLeft(w).withSizeKeepingCentre(w, 22.0f), text,
-                                  colour.withAlpha(0.16f), colour);
-            }
+            chip(text, colour);
             break;
         }
         default: break;
@@ -621,8 +1299,19 @@ void OnlineSearchView::selectedRowsChanged(int lastRowSelected) {
     showDetail(lastRowSelected);
 }
 
-void OnlineSearchView::returnKeyPressed(int) {
-    copyLink();
+void OnlineSearchView::returnKeyPressed(int lastRowSelected) {
+    if (page == Page::Albums) openAlbum(lastRowSelected);
+    else if (page == Page::List) toggleChecked(lastRowSelected);
+    else copyLink();
+}
+
+void OnlineSearchView::cellClicked(int rowNumber, int columnId, const juce::MouseEvent&) {
+    if (page == Page::List && columnId == colCheck) toggleChecked(rowNumber);
+}
+
+void OnlineSearchView::cellDoubleClicked(int rowNumber, int columnId, const juce::MouseEvent&) {
+    if (page == Page::Albums) openAlbum(rowNumber);
+    else if (page == Page::List && columnId != colCheck) toggleChecked(rowNumber);
 }
 
 //==============================================================================
@@ -647,13 +1336,18 @@ void OnlineSearchView::VideoModel::paintListBoxItem(int row, juce::Graphics& g, 
 
     auto area = juce::Rectangle<int>(width, height).reduced(10, 6);
 
-    // A la derecha: qué tanto coincide y de dónde viene.
+    // A la derecha: qué tanto coincide y de dónde viene. Un video de una lista de YouTube lo
+    // eligió quien armó la lista: no se compara.
     auto right = area.removeFromRight(100);
     area.removeFromRight(8);
-    const auto label = UiStyle::toUpper(owner.matchLabel(v.score));
-    const auto colour = owner.matchColour(v.score);
-    const float w = juce::jmin((float) right.getWidth(), UiStyle::getChipWidth(label, 20.0f, true));
-    UiStyle::drawChip(g, right.removeFromTop(20).toFloat().removeFromRight(w), label, colour.withAlpha(0.16f), colour, true);
+    if (!owner.isYouTubeItem(owner.detailRow)) {
+        const auto label = UiStyle::toUpper(owner.matchLabel(v.score));
+        const auto colour = owner.matchColour(v.score);
+        const float w = juce::jmin((float) right.getWidth(), UiStyle::getChipWidth(label, 20.0f, true));
+        UiStyle::drawChip(g, right.removeFromTop(20).toFloat().removeFromRight(w), label, colour.withAlpha(0.16f), colour, true);
+    } else {
+        right.removeFromTop(20);
+    }
     g.setColour(t.getMutedTextColour());
     g.setFont(UiStyle::caption(10.5f));
     g.drawText(UiStyle::toUpper(TRANS(v.fromMusic ? "online_search_source_music" : "online_search_source_web")),
@@ -689,30 +1383,69 @@ void OnlineSearchView::paint(juce::Graphics& g) {
     g.fillAll(t.getBaseBackgroundColour());
 
     // Estado de la búsqueda, a la derecha del campo.
-    g.setColour(results.working ? t.getHighlightColour() : t.getMutedTextColour());
+    const bool working = page == Page::Albums ? albumResults.working : results.working;
+    g.setColour(working ? t.getHighlightColour() : t.getMutedTextColour());
     g.setFont(UiStyle::ui(13.0f));
     g.drawText(statusText(), statusArea, juce::Justification::centredRight, true);
 
-    // Detalle de la canción elegida.
+    // La cabecera de la lista abierta: carátula, título, de quién es y cómo va.
+    if (page == Page::List) {
+        drawCover(g, searcher.getCover(list.coverUrl), listCoverArea.toFloat(), 6.0f,
+                  list.source == SongSearcher::List::Source::DeezerAlbum ? "music" : "list");
+        auto info = listInfoArea;
+        g.setColour(t.getPrimaryTextColour());
+        g.setFont(UiStyle::semibold(16.0f));
+        g.drawText(list.title.isNotEmpty() ? list.title : TRANS("online_list_loading"), info.removeFromTop(22),
+                   juce::Justification::centredLeft, true);
+        juce::StringArray parts;
+        if (list.owner.isNotEmpty()) parts.add(TrackNaming::display(list.owner));
+        if (list.year > 0) parts.add(juce::String(list.year));
+        if (list.total > 0) parts.add(TRANS(list.total == 1 ? "online_list_songs_one" : "online_list_songs").replace("%1", juce::String(list.total)));
+        g.setColour(t.getSecondaryTextColour());
+        g.setFont(UiStyle::ui(13.0f));
+        g.drawText(parts.joinIntoString(dot()), info.removeFromTop(19), juce::Justification::centredLeft, true);
+        const auto status = listStatusText();
+        g.setColour(list.state == SongSearcher::List::State::Error || list.error == "youtube_wait" ? t.getWarningColour()
+                    : list.state == SongSearcher::List::State::Done ? t.getMutedTextColour() : t.getHighlightColour());
+        g.setFont(UiStyle::ui(12.5f));
+        g.drawText(status, info.removeFromTop(18), juce::Justification::centredLeft, true);
+
+        g.setColour(t.getSecondaryTextColour());
+        g.setFont(UiStyle::ui(13.0f));
+        g.drawFittedText(listSummaryText(), listSummaryArea, juce::Justification::centredLeft, 2, 0.85f);
+    }
+
+    // Detalle de la canción (o del álbum) elegida.
     UiStyle::drawPanel(g, detailArea.toFloat());
-    if (!hasLinks) {
+    if (page == Page::Albums) {
+        if (detailRow < 0 || detailRow >= (int) albumResults.albums.size()) {
+            UiStyle::drawEmptyState(g, detailArea, "music", TRANS("online_album_pick"), {});
+        } else {
+            const auto& album = albumResults.albums[(size_t) detailRow];
+            drawCover(g, searcher.getCover(album.coverUrl), coverArea.toFloat(), 8.0f, "music");
+            auto info = infoArea;
+            const auto titleFont = UiStyle::semibold(17.0f);
+            const bool oneLine = juce::GlyphArrangement::getStringWidth(titleFont, album.title) <= (float) info.getWidth();
+            g.setColour(t.getPrimaryTextColour());
+            g.setFont(titleFont);
+            g.drawFittedText(album.title, info.removeFromTop(oneLine ? 26 : 44), juce::Justification::topLeft, 2, 0.9f);
+            g.setColour(t.getSecondaryTextColour());
+            g.setFont(UiStyle::ui(14.0f));
+            g.drawText(TrackNaming::display(album.artist), info.removeFromTop(20), juce::Justification::centredLeft, true);
+            g.setColour(t.getMutedTextColour());
+            g.setFont(UiStyle::ui(13.0f));
+            juce::String line = recordTypeLabel(album.recordType);
+            if (album.tracks > 0) line << dot() << TRANS(album.tracks == 1 ? "online_list_songs_one" : "online_list_songs").replace("%1", juce::String(album.tracks));
+            g.drawText(line, info.removeFromTop(20), juce::Justification::centredLeft, true);
+            UiStyle::drawEmptyState(g, videoMessageArea, "list", TRANS("online_album_hint_title"), TRANS("online_album_hint"));
+        }
+    } else if (!hasLinks) {
         UiStyle::drawEmptyState(g, detailArea, "music", TRANS("online_search_pick"), {});
     } else {
         const auto& track = links.track;
 
         // Carátula (o un recuadro con una nota mientras llega).
-        const auto cover = coverArea.toFloat();
-        if (links.cover.isValid()) {
-            juce::Graphics::ScopedSaveState state(g);
-            juce::Path clip;
-            clip.addRoundedRectangle(cover, 8.0f);
-            g.reduceClipRegion(clip);
-            g.drawImage(links.cover, cover, juce::RectanglePlacement::fillDestination);
-        } else {
-            g.setColour(t.getRaisedColour());
-            g.fillRoundedRectangle(cover, 8.0f);
-            UiStyle::drawIcon(g, "music", cover.withSizeKeepingCentre(40.0f, 40.0f), t.getMutedTextColour());
-        }
+        drawCover(g, links.cover, coverArea.toFloat(), 8.0f, "music");
 
         // El título ocupa dos líneas solo si no cabe en una.
         auto info = infoArea;
@@ -736,7 +1469,7 @@ void OnlineSearchView::paint(juce::Graphics& g) {
         g.drawText(numbers, info.removeFromTop(20), juce::Justification::centredLeft, true);
 
         // ¿Ya la tiene la emisora?
-        const int owned = detailRow >= 0 && detailRow < (int) ownedIds.size() ? ownedIds[(size_t) detailRow] : -1;
+        const int owned = ownedAt(detailRow);
         auto ownedRow = ownedArea.toFloat();
         if (owned >= 0) {
             const auto text = UiStyle::toUpper(TRANS("online_search_owned"));
@@ -756,7 +1489,7 @@ void OnlineSearchView::paint(juce::Graphics& g) {
             g.drawText(TRANS("online_search_not_owned"), ownedRow.toNearestInt(), juce::Justification::centredLeft, true);
         }
 
-        UiStyle::drawSectionTitle(g, videosCaptionArea, TRANS("online_search_links"));
+        UiStyle::drawSectionTitle(g, videosCaptionArea, TRANS(isYouTubeItem(detailRow) ? "online_list_video" : "online_search_links"));
     }
 
     // Pie: lo último que pasó o de dónde salen los datos.
@@ -774,8 +1507,8 @@ void OnlineSearchView::paintOverChildren(juce::Graphics& g) {
                       t.getMutedTextColour());
 
     // La tabla vacía dice por qué.
-    if (results.tracks.empty()) {
-        const auto area = tableArea.withTrimmedTop(table.getHeaderHeight());
+    const auto area = tableArea.withTrimmedTop(table.getHeaderHeight());
+    if (page == Page::Songs && results.tracks.empty()) {
         if (results.working)
             UiStyle::drawEmptyState(g, area, "search", TRANS("online_search_status_working"), "\"" + searchBox.getText().trim() + "\"");
         else if (results.error.isNotEmpty())
@@ -784,10 +1517,25 @@ void OnlineSearchView::paintOverChildren(juce::Graphics& g) {
             UiStyle::drawEmptyState(g, area, "search", TRANS("online_search_no_results"), TRANS("online_search_no_results_hint"));
         else
             UiStyle::drawEmptyState(g, area, "globe", TRANS("online_search_empty_title"), TRANS("online_search_empty_hint"));
+    } else if (page == Page::Albums && albumResults.albums.empty()) {
+        if (albumResults.working)
+            UiStyle::drawEmptyState(g, area, "search", TRANS("online_album_status_working"), "\"" + searchBox.getText().trim() + "\"");
+        else if (albumResults.error.isNotEmpty())
+            UiStyle::drawEmptyState(g, area, "globe", TRANS("online_search_error").replace("%1", errorText(albumResults.error)), {});
+        else if (albumResults.generation > 0)
+            UiStyle::drawEmptyState(g, area, "search", TRANS("online_album_no_results"), TRANS("online_search_no_results_hint"));
+        else
+            UiStyle::drawEmptyState(g, area, "globe", TRANS("online_album_empty_title"), TRANS("online_album_empty_hint"));
+    } else if (page == Page::List && list.items.empty()) {
+        if (list.state == SongSearcher::List::State::Error)
+            UiStyle::drawEmptyState(g, area, "globe", TRANS("online_list_error").replace("%1", errorText(list.error)), {});
+        else
+            UiStyle::drawEmptyState(g, area, "search", TRANS("online_list_loading"),
+                                    list.source == SongSearcher::List::Source::YouTube ? TRANS("online_list_loading_youtube") : juce::String());
     }
 
     // La lista de videos vacía: buscando, error o nada.
-    if (hasLinks && links.videos.empty()) {
+    if (page != Page::Albums && hasLinks && links.videos.empty()) {
         const bool pending = links.state == SongSearcher::Links::State::Pending;
         const auto title = pending ? TRANS("online_search_links_working")
                          : links.error.isNotEmpty() ? errorText(links.error) : TRANS("online_search_links_none");
@@ -800,7 +1548,12 @@ void OnlineSearchView::resized() {
     auto area = getLocalBounds().reduced(padding);
 
     auto top = area.removeFromTop(UiStyle::controlHeight + 2);
-    searchBox.setBounds(top.removeFromLeft(juce::jmin(560, top.getWidth() - 260)));
+    modeArea = top.removeFromLeft(juce::jmax(songsModeButton.getBestWidthForHeight(top.getHeight()),
+                                             albumsModeButton.getBestWidthForHeight(top.getHeight())) * 2 + 24);
+    songsModeButton.setBounds(modeArea.withWidth(modeArea.getWidth() / 2));
+    albumsModeButton.setBounds(modeArea.withTrimmedLeft(modeArea.getWidth() / 2));
+    top.removeFromLeft(10);
+    searchBox.setBounds(top.removeFromLeft(juce::jmin(520, top.getWidth() - 260)));
     top.removeFromLeft(10);
     searchButton.setBounds(top.removeFromLeft(searchButton.getBestWidthForHeight(top.getHeight()) + 30));
     top.removeFromLeft(12);
@@ -824,21 +1577,65 @@ void OnlineSearchView::resized() {
 
     detailArea = area.removeFromRight(juce::jmin(detailWidth, area.getWidth() * 45 / 100));
     area.removeFromRight(12);
+
+    // Una lista: arriba su cabecera (con "Volver") y abajo las casillas y "Descargar".
+    listHeaderArea = listSummaryArea = listCoverArea = listInfoArea = {};
+    if (page == Page::List) {
+        listHeaderArea = area.removeFromTop(listHeaderHeight);
+        auto header = listHeaderArea;
+        backButton.setBounds(header.removeFromLeft(backButton.getBestWidthForHeight(32) + 30).withSizeKeepingCentre(
+            backButton.getBestWidthForHeight(32) + 30, 32));
+        header.removeFromLeft(12);
+        listCoverArea = header.removeFromLeft(listCoverSize).withSizeKeepingCentre(listCoverSize, listCoverSize);
+        header.removeFromLeft(12);
+        listInfoArea = header.withSizeKeepingCentre(header.getWidth(), 59);
+        area.removeFromTop(8);
+
+        auto bar = area.removeFromBottom(listBarHeight);
+        area.removeFromBottom(8);
+        const int h = 32;
+        auto fit = [h](juce::TextButton& b) { return b.getBestWidthForHeight(h) + 24; };
+        checkAllButton.setBounds(bar.removeFromLeft(fit(checkAllButton)).withSizeKeepingCentre(fit(checkAllButton), h));
+        bar.removeFromLeft(4);
+        checkNoneButton.setBounds(bar.removeFromLeft(fit(checkNoneButton)).withSizeKeepingCentre(fit(checkNoneButton), h));
+        bar.removeFromLeft(12);
+        if (listDownloadButton.isVisible()) {
+            const int w = fit(listDownloadButton) + 10;
+            listDownloadButton.setBounds(bar.removeFromRight(w).withSizeKeepingCentre(w, UiStyle::controlHeight));
+            bar.removeFromRight(8);
+        }
+        if (listCancelButton.isVisible()) {
+            listCancelButton.setBounds(bar.removeFromRight(fit(listCancelButton)).withSizeKeepingCentre(fit(listCancelButton), h));
+            bar.removeFromRight(8);
+        }
+        listSummaryArea = bar;
+    }
     tableArea = area;
     table.setBounds(area);
-    // En una ventana angosta el álbum no cabe (se ve en el detalle).
+
     auto& header = table.getHeader();
-    const bool roomy = table.getWidth() >= 640;
-    if (header.isColumnVisible(colAlbum) != roomy) header.setColumnVisible(colAlbum, roomy);
-    const int fixed = 70 + 120 + table.getViewport()->getScrollBarThickness();
-    const int flexible = juce::jmax(160, table.getWidth() - fixed);
-    if (roomy) {
-        header.setColumnWidth(colTitle, flexible * 40 / 100);
-        header.setColumnWidth(colArtist, flexible * 30 / 100);
-        header.setColumnWidth(colAlbum, flexible - flexible * 40 / 100 - flexible * 30 / 100);
+    const int scroll = table.getViewport()->getScrollBarThickness();
+    if (page == Page::Songs) {
+        // En una ventana angosta el álbum no cabe (se ve en el detalle).
+        const bool roomy = table.getWidth() >= 640;
+        if (header.isColumnVisible(colAlbum) != roomy) header.setColumnVisible(colAlbum, roomy);
+        const int flexible = juce::jmax(160, table.getWidth() - (70 + 120 + scroll));
+        if (roomy) {
+            header.setColumnWidth(colTitle, flexible * 40 / 100);
+            header.setColumnWidth(colArtist, flexible * 30 / 100);
+            header.setColumnWidth(colAlbum, flexible - flexible * 40 / 100 - flexible * 30 / 100);
+        } else {
+            header.setColumnWidth(colTitle, flexible * 55 / 100);
+            header.setColumnWidth(colArtist, flexible - flexible * 55 / 100);
+        }
+    } else if (page == Page::Albums) {
+        const int flexible = juce::jmax(160, table.getWidth() - (110 + 90 + scroll));
+        header.setColumnWidth(colAlbumName, flexible * 55 / 100);
+        header.setColumnWidth(colAlbumArtist, flexible - flexible * 55 / 100);
     } else {
-        header.setColumnWidth(colTitle, flexible * 55 / 100);
-        header.setColumnWidth(colArtist, flexible - flexible * 55 / 100);
+        const int flexible = juce::jmax(160, table.getWidth() - (36 + 40 + 84 + 130 + scroll));
+        header.setColumnWidth(colItemTitle, flexible * 58 / 100);
+        header.setColumnWidth(colItemArtist, flexible - flexible * 58 / 100);
     }
 
     // Detalle: carátula y datos, si ya la tiene, los videos y las acciones abajo.
@@ -870,6 +1667,13 @@ void OnlineSearchView::resized() {
             row.removeFromLeft(8);
         }
     };
+    if (page == Page::Albums) {
+        columns(d.removeFromBottom(h), { &albumOpenButton, &albumDeezerButton }, false);
+        d.removeFromBottom(10);
+        videoList.setBounds(d);
+        videoMessageArea = d;
+        return;
+    }
     columns(d.removeFromBottom(h), { &youTubeButton, &musicButton, &deezerButton, &spotifyButton }, false);
     d.removeFromBottom(6);
     if (downloadButton.isVisible()) columns(d.removeFromBottom(h), { &downloadButton, &copyButton }, true);
@@ -886,8 +1690,12 @@ void OnlineSearchView::resized() {
 
 void OnlineSearchView::lookAndFeelChanged() {
     auto& t = ThemeManager::getInstance();
+    songsModeButton.setButtonText(TRANS("online_mode_songs"));
+    albumsModeButton.setButtonText(TRANS("online_mode_albums"));
+    songsModeButton.setTooltip(TRANS("tip_online_mode_songs"));
+    albumsModeButton.setTooltip(TRANS("tip_online_mode_albums"));
     searchBox.setFont(UiStyle::ui(14.5f));
-    searchBox.setTextToShowWhenEmpty(TRANS("online_search_placeholder"), t.getMutedTextColour());
+    searchBox.setTextToShowWhenEmpty(TRANS(albumMode ? "online_album_placeholder" : "online_search_placeholder"), t.getMutedTextColour());
     searchButton.setButtonText(TRANS("online_search_btn"));
     linkField.setFont(UiStyle::mono(12.5f));
     linkField.applyFontToAllText(UiStyle::mono(12.5f));
@@ -903,16 +1711,22 @@ void OnlineSearchView::lookAndFeelChanged() {
     spotifyButton.setButtonText(TRANS("online_search_spotify"));
     spotifyButton.setTooltip(TRANS("tip_online_spotify"));
     searchYouTubeButton.setButtonText(TRANS("online_search_search_youtube"));
+    albumOpenButton.setButtonText(TRANS("online_album_open"));
+    albumOpenButton.setTooltip(TRANS("tip_online_album_open"));
+    albumDeezerButton.setButtonText(TRANS("online_search_open_deezer"));
+    backButton.setButtonText(TRANS("online_list_back"));
+    backButton.setTooltip(TRANS("tip_online_list_back"));
+    checkAllButton.setButtonText(TRANS("online_list_check_all"));
+    checkNoneButton.setButtonText(TRANS("online_list_check_none"));
+    listCancelButton.setButtonText(TRANS("online_list_cancel"));
+    listCancelButton.setTooltip(TRANS("tip_online_list_cancel"));
+    listDownloadButton.setTooltip(TRANS("tip_online_list_download"));
     closeButton.setButtonText(TRANS("review_close"));
 
-    auto& header = table.getHeader();
-    header.setColumnName(colTitle, TRANS("header_title"));
-    header.setColumnName(colArtist, TRANS("header_artist"));
-    header.setColumnName(colAlbum, TRANS("online_search_col_album"));
-    header.setColumnName(colLength, TRANS("header_length"));
-    header.setColumnName(colOwned, TRANS("online_search_col_owned"));
+    configureColumns();
     table.setColour(juce::ListBox::backgroundColourId, t.getPanelBackgroundColour());
     videoList.setColour(juce::ListBox::backgroundColourId, juce::Colours::transparentBlack);
+    refreshListBar();
     resized();
     repaint();
 }

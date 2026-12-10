@@ -111,22 +111,21 @@ void MusicLibrary::importFiles(const juce::Array<juce::File>& files, const juce:
 }
 
 MusicLibrary::DownloadImport MusicLibrary::importDownloaded(const juce::File& file, const juce::String& batchSource,
-                                                            const juce::String& isrc) {
+                                                            const juce::String& isrc, int* batchInOut, int batchFiles) {
     const juce::ScopedLock il(importLock);
     DownloadImport result;
-    int batch = 0;
-    {
+    int batch = batchInOut != nullptr ? *batchInOut : 0;
+    if (batch <= 0) {
         const juce::ScopedLock sl(dbLock);
-        batch = juce::jmax(0, db.createImportBatch(batchSource.toStdString(), -1, 1));
+        batch = juce::jmax(0, db.createImportBatch(batchSource.toStdString(), -1, juce::jmax(1, batchFiles)));
+        if (batchInOut != nullptr) *batchInOut = batch;
     }
-    result.result = processAndAddTrack(file, "", batch);
-    if (result.result == ImportResult::Added) {
+    int trackId = -1;
+    result.result = processAndAddTrack(file, "", batch, &trackId);
+    if (result.result == ImportResult::Added && trackId != -1) {
+        result.trackId = trackId;
         const juce::ScopedLock sl(dbLock);
-        const auto ids = db.getPendingTracksOfBatch(batch);
-        if (!ids.empty()) {
-            result.trackId = ids.front();
-            if (isrc.isNotEmpty()) db.setOnlineIds(result.trackId, "", isrc.toStdString());
-        }
+        if (isrc.isNotEmpty()) db.setOnlineIds(result.trackId, "", isrc.toStdString());
     }
     return result;
 }

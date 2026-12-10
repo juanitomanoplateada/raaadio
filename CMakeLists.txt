@@ -227,6 +227,8 @@ target_sources(RAAADIO PRIVATE
     Source/network/SongSearch.cpp
     Source/network/SongSearcher.h
     Source/network/SongSearcher.cpp
+    Source/network/SongLists.h
+    Source/network/SongLists.cpp
     Source/network/DownloadTools.h
     Source/network/DownloadTools.cpp
     Source/network/SongDownload.h
@@ -420,6 +422,7 @@ if(RAAADIO_BUILD_TESTS)
         Source/network/HttpTransport.cpp
         Source/network/SongSearch.cpp
         Source/network/SongSearcher.cpp
+        Source/network/SongLists.cpp
         Source/network/DownloadTools.cpp
         Source/network/SongDownload.cpp
         Source/network/SongDownloader.cpp

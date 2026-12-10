@@ -10,6 +10,14 @@ namespace {
     const std::string acknowledgedKey = "downloads.acknowledged";
     const std::string linksAcknowledgedKey = "downloads.linksAcknowledged";
 
+    // Una canción de la fila, para guardarla.
+    std::string queueData(const SongSearch::Track& track, const SongSearch::Video& video) {
+        auto* data = new juce::DynamicObject();
+        data->setProperty("track", SongSearch::toVar(track));
+        data->setProperty("video", SongSearch::toVar(video));
+        return juce::JSON::toString(juce::var(data), true).toStdString();
+    }
+
     // Lo último que yt-dlp dijo de un error, sin el prefijo.
     juce::String lastError(const juce::StringArray& lines) {
         for (int i = lines.size(); --i >= 0;)
@@ -40,7 +48,40 @@ SongDownloader::SongDownloader(MusicLibrary& lib, Services s)
         status.pausedUntil = juce::Time(until);
         status.pauseReason = SongDownload::problemFromKey(getSetting(pauseReasonKey));
     }
+    restoreQueue();
     startThread(juce::Thread::Priority::low);
+}
+
+void SongDownloader::restoreQueue() {
+    // Lo que quedó en la fila al cerrar el programa (la que se estaba bajando vuelve a empezar).
+    const auto savedGroups = library.withDatabase([](Database& db) {
+        db.removeFinishedDownloadGroups();
+        return db.getDownloadGroups();
+    });
+    const auto rows = library.withDatabase([](Database& db) { return db.getQueuedDownloads(); });
+    const juce::ScopedLock sl(lock);
+    for (const auto& g : savedGroups)
+        groups.push_back({ g.id, juce::String::fromUTF8(g.name.c_str()), g.batch });
+    for (const auto& row : rows) {
+        const auto data = juce::JSON::parse(juce::String::fromUTF8(row.data.c_str()));
+        Job j;
+        j.track = SongSearch::trackFromVar(data["track"]);
+        j.video = SongSearch::videoFromVar(data["video"]);
+        if (j.track.title.isEmpty() || (j.video.id.isNotEmpty() && !SongDownload::isValidVideoId(j.video.id))) {
+            library.withDatabase([&row](Database& db) { return db.removeQueuedDownload(row.id); });
+            continue;
+        }
+        j.id = nextJobId++;
+        j.groupId = row.groupId;
+        j.queueRow = row.id;
+        jobs.push_back(j);
+    }
+}
+
+void SongDownloader::forgetQueued(const Job& j) {
+    if (j.queueRow <= 0) return;
+    const int row = j.queueRow;
+    library.withDatabase([row](Database& db) { return db.removeQueuedDownload(row); });
 }
 
 SongDownloader::~SongDownloader() {
@@ -191,22 +232,80 @@ SongDownloader::Job* SongDownloader::job(int jobId) {
     return nullptr;
 }
 
-int SongDownloader::enqueue(const SongSearch::Track& track, const SongSearch::Video& video) {
-    if (!SongDownload::isValidVideoId(video.id)) return 0;
-    int id = 0;
+int SongDownloader::enqueue(const SongSearch::Track& track, const SongSearch::Video& video, int groupId) {
+    // Sin video se busca a su turno; con uno, tiene que ser un id de YouTube (no otro argumento).
+    if (video.id.isNotEmpty() && !SongDownload::isValidVideoId(video.id)) return 0;
+    if (track.title.isEmpty() && track.titleShort.isEmpty()) return 0;
     {
         const juce::ScopedLock sl(lock);
         for (const auto& j : jobs)
-            if (j.kind == Kind::Song && !j.isFinished() && (j.track.id == track.id || j.video.id == video.id)) return 0;
+            if (j.kind == Kind::Song && !j.isFinished()
+                && (j.track.id == track.id || (video.id.isNotEmpty() && j.video.id == video.id))) return 0;
+    }
+
+    // Guardada, para que siga aunque se cierre el programa.
+    const auto json = queueData(track, video);
+    const int row = library.withDatabase([groupId, &json](Database& db) { return db.addQueuedDownload(juce::jmax(0, groupId), json); });
+
+    int id = 0;
+    {
+        const juce::ScopedLock sl(lock);
         Job j;
         j.id = id = nextJobId++;
         j.track = track;
         j.video = video;
+        j.groupId = juce::jmax(0, groupId);
+        j.queueRow = juce::jmax(0, row);
         jobs.push_back(j);
     }
     notify();
     sendChangeMessage();
     return id;
+}
+
+int SongDownloader::startGroup(const juce::String& name) {
+    const auto text = name.trim().isNotEmpty() ? name.trim() : juce::String("YouTube");
+    int id = library.withDatabase([&text](Database& db) { return db.addDownloadGroup(text.toStdString()); });
+    const juce::ScopedLock sl(lock);
+    if (id <= 0) id = nextLocalGroup++;
+    groups.push_back({ id, text, 0 });
+    return id;
+}
+
+std::optional<SongDownloader::Group> SongDownloader::getGroup(int groupId) const {
+    const juce::ScopedLock sl(lock);
+    for (const auto& g : groups)
+        if (g.id == groupId) return g;
+    return std::nullopt;
+}
+
+void SongDownloader::cancelGroup(int groupId) {
+    if (groupId <= 0) return;
+    std::vector<Job> forget;
+    {
+        const juce::ScopedLock sl(lock);
+        for (auto& j : jobs) {
+            if (j.groupId != groupId || j.isFinished()) continue;
+            if (j.state == State::Queued) {
+                j.state = State::Cancelled;
+                forget.push_back(j);
+                j.queueRow = 0;
+            } else {
+                cancelRequested.insert(j.id);  // la que se está bajando se cancela en su hilo
+            }
+        }
+    }
+    for (const auto& j : forget) forgetQueued(j);
+    notify();
+    sendChangeMessage();
+}
+
+int SongDownloader::readList(const juce::String& url, const ProcessRunner::LineCallback& onLine,
+                             const ProcessRunner::StopCheck& shouldStop) {
+    const auto t = getTools();
+    if (!t.ready()) return ProcessRunner::couldNotStart;
+    if (getStatus().pausedUntil > juce::Time::getCurrentTime()) return SongLists::youTubePaused;
+    return services.run(SongLists::listArguments(t, url), onLine, shouldStop);
 }
 
 int SongDownloader::enqueueLink(const juce::String& pasted) {
@@ -230,18 +329,26 @@ int SongDownloader::enqueueLink(const juce::String& pasted) {
 }
 
 void SongDownloader::cancel(int jobId) {
+    std::optional<Job> forget;
     {
         const juce::ScopedLock sl(lock);
         auto* j = job(jobId);
         if (j == nullptr || j->isFinished()) return;
-        if (j->state == State::Queued) j->state = State::Cancelled;  // la que corre se cancela en su hilo
-        else cancelRequested.insert(jobId);
+        if (j->state == State::Queued) {
+            j->state = State::Cancelled;  // la que corre se cancela en su hilo
+            forget = *j;
+            j->queueRow = 0;
+        } else {
+            cancelRequested.insert(jobId);
+        }
     }
+    if (forget.has_value()) forgetQueued(*forget);
     notify();
     sendChangeMessage();
 }
 
 void SongDownloader::retry(int jobId) {
+    std::optional<Job> save;
     {
         const juce::ScopedLock sl(lock);
         auto* j = job(jobId);
@@ -250,6 +357,15 @@ void SongDownloader::retry(int jobId) {
         j->progress = 0.0;
         j->problem = SongDownload::Problem::None;
         j->detail = {};
+        if (j->kind == Kind::Song && j->queueRow <= 0) save = *j;
+    }
+    if (save.has_value()) {
+        // Vuelve a la fila guardada.
+        const auto json = queueData(save->track, save->video);
+        const int group = save->groupId;
+        const int row = library.withDatabase([group, &json](Database& db) { return db.addQueuedDownload(group, json); });
+        const juce::ScopedLock sl(lock);
+        if (auto* j = job(jobId)) j->queueRow = juce::jmax(0, row);
     }
     notify();
     sendChangeMessage();
@@ -427,18 +543,28 @@ void SongDownloader::run() {
 }
 
 void SongDownloader::finishJob(int jobId, int recordId, State state, SongDownload::Problem problem, const juce::String& detail, int trackId) {
+    std::optional<Job> forget;
     {
         const juce::ScopedLock sl(lock);
+        // Se cierra el programa (no la canceló el operador): sigue en la fila guardada.
+        const bool closing = threadShouldExit() && cancelRequested.count(jobId) == 0;
         if (auto* j = job(jobId)) {
             j->state = state;
             j->problem = problem;
             j->detail = detail;
             j->trackId = trackId;
             if (state == State::Done || state == State::Duplicate) j->progress = 1.0;
+            // Terminó, falló o la canceló el operador: ya no hace falta guardarla. Si YouTube
+            // pidió esperar (vuelve a la fila), sí.
+            if (j->kind == Kind::Song && state != State::Queued && !closing && j->queueRow > 0) {
+                forget = *j;
+                j->queueRow = 0;
+            }
         }
         cancelRequested.erase(jobId);
         if (status.activeJob == jobId) status.activeJob = 0;
     }
+    if (forget.has_value()) forgetQueued(*forget);
     if (recordId > 0) {
         const auto dbStatus = state == State::Done ? Database::DownloadStatus::Done
                             : state == State::Duplicate ? Database::DownloadStatus::Duplicate
@@ -447,6 +573,53 @@ void SongDownloader::finishJob(int jobId, int recordId, State state, SongDownloa
         library.withDatabase([&](Database& db) { return db.finishDownload(recordId, dbStatus, trackId, error); });
     }
     sendChangeMessage();
+}
+
+bool SongDownloader::findVideoFor(int jobId, Job& current) {
+    // Como la búsqueda de la ventana: YouTube Music y, si no coincide, YouTube. Solo se baja si
+    // coincide bien; si no, el operador elige el video a mano.
+    auto ask = [this](const HttpTransport::Request& r, bool music, std::vector<SongSearch::Video>& found, juce::String& e) {
+        if (threadShouldExit()) return false;
+        auto request = r;
+        request.headers = "User-Agent: " + OnlineMetadata::userAgent() + (r.headers.isNotEmpty() ? "\r\n" + r.headers : juce::String());
+        const auto response = services.transport(request);
+        if (response.status == 429) {
+            e = "youtube_wait";
+            return false;
+        }
+        if (response.status != 200) {
+            e = response.status == 0 ? juce::String("offline") : "http " + juce::String(response.status);
+            return false;
+        }
+        auto parsed = music ? SongSearch::parseYouTubeMusicSearch(response.body) : SongSearch::parseYouTubeSearch(response.body);
+        found.insert(found.end(), parsed.begin(), parsed.end());
+        return true;
+    };
+    juce::String error;
+    const auto videos = SongSearch::findVideos(current.track, services.language, ask, error, 3);
+
+    if (threadShouldExit() || isCancelRequested(jobId)) {
+        finishJob(jobId, -1, State::Cancelled, SongDownload::Problem::None, {}, -1);
+        return false;
+    }
+    if (error == "youtube_wait") {
+        // Como con las descargas: la fila se para y la canción espera su turno.
+        pauseFor(SongDownload::Problem::RateLimited);
+        finishJob(jobId, -1, State::Queued, SongDownload::Problem::RateLimited, "HTTP 429", -1);
+        return false;
+    }
+    if (videos.empty() || videos.front().score < SongSearch::goodMatch) {
+        const auto problem = videos.empty() && error.isNotEmpty() ? SongDownload::Problem::Network : SongDownload::Problem::NoMatch;
+        finishJob(jobId, -1, State::Failed, problem, error, -1);
+        return false;
+    }
+    current.video = videos.front();
+    {
+        const juce::ScopedLock sl(lock);
+        if (auto* j = job(jobId)) j->video = current.video;
+    }
+    sendChangeMessage();
+    return true;
 }
 
 void SongDownloader::runJob(int jobId) {
@@ -461,6 +634,9 @@ void SongDownloader::runJob(int jobId) {
         status.activeJob = jobId;
     }
     sendChangeMessage();
+
+    // Una canción de un álbum que todavía no tiene video: se busca ahora.
+    if (current.video.id.isEmpty() && !findVideoFor(jobId, current)) return;
 
     const auto videoId = current.video.id;
     const int recordId = library.withDatabase([&](Database& db) {
@@ -522,9 +698,31 @@ void SongDownloader::runJob(int jobId) {
     const auto named = folder.getChildFile(SongDownload::fileName(current.track) + ".mp3");
     if (mp3 != named && mp3.moveFileTo(named)) mp3 = named;
 
-    const auto source = "YouTube: " + current.track.artist + " - " + current.track.title;
-    const auto imported = library.importDownloaded(mp3, source, current.track.isrc);
+    // Suelta, en un lote propio; de un álbum o una playlist, en el lote del grupo.
+    juce::String source = "YouTube: " + current.track.artist + " - " + current.track.title;
+    int batch = 0, files = 1;
+    if (current.groupId > 0) {
+        const juce::ScopedLock sl(lock);
+        for (const auto& g : groups)
+            if (g.id == current.groupId) {
+                source = "YouTube: " + g.name;
+                batch = g.batch;
+            }
+        files = 0;
+        for (const auto& j : jobs) files += j.groupId == current.groupId ? 1 : 0;
+    }
+    const int batchBefore = batch;
+    const auto imported = library.importDownloaded(mp3, source, current.track.isrc, &batch, files);
     cleanUp();
+    if (current.groupId > 0 && batch > 0 && batch != batchBefore) {
+        {
+            const juce::ScopedLock sl(lock);
+            for (auto& g : groups)
+                if (g.id == current.groupId) g.batch = batch;
+        }
+        const int group = current.groupId;
+        library.withDatabase([group, batch](Database& db) { return db.setDownloadGroupBatch(group, batch); });
+    }
 
     switch (imported.result) {
         case MusicLibrary::ImportResult::Added:

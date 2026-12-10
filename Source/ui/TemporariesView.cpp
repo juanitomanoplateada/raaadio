@@ -610,7 +610,8 @@ juce::String TemporariesView::linkProblemText(const SongDownloader::Job& job) co
         case P::NoAudio:       return TRANS("temp_link_no_audio").replace("%1", site);
         case P::Unsupported:   return TRANS("temp_link_unsupported").replace("%1", site);
         case P::Live:          return TRANS("temp_link_live");
-        case P::Unavailable:   return TRANS("temp_link_unavailable");
+        case P::Unavailable:
+        case P::NoMatch:       return TRANS("temp_link_unavailable");  // los enlaces no se buscan
         case P::AgeRestricted: return TRANS("temp_link_age").replace("%1", site);
         case P::Region:        return TRANS("temp_link_region");
         case P::RateLimited:

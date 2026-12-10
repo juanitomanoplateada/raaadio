@@ -113,6 +113,18 @@ void Database::createCatalogTables() {
             "finished_at TEXT DEFAULT '');");
     execute("CREATE INDEX IF NOT EXISTS idx_downloads_started ON downloads(started_at);");
 
+    // La fila de descargas que sigue al volver a abrir el programa (un álbum puede tardar horas).
+    execute("CREATE TABLE IF NOT EXISTS download_groups ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "name TEXT DEFAULT '', "
+            "batch INTEGER DEFAULT 0, "
+            "created_at TEXT DEFAULT '');");
+    execute("CREATE TABLE IF NOT EXISTS download_queue ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "group_id INTEGER DEFAULT 0, "
+            "data TEXT NOT NULL, "
+            "created_at TEXT DEFAULT '');");
+
     // Búsqueda sin mayúsculas ni tildes (FTS5). keys: las claves del artista y el título
     // ("dleon" para "D'León"), que el separador de palabras de FTS no produce.
     ftsAvailable = sqlite3_exec(db, "CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5("
@@ -762,4 +774,50 @@ std::vector<Database::DownloadStart> Database::getDownloadStartsSince(int minute
          [minutes](sqlite3_stmt* s) { bindText(s, 1, "-" + std::to_string(minutes) + " minutes"); },
          [&starts](sqlite3_stmt* s) { starts.push_back({ columnText(s, 0), columnText(s, 1) }); });
     return starts;
+}
+
+int Database::addDownloadGroup(const std::string& name) {
+    const bool ok = run("INSERT INTO download_groups (name, batch, created_at) VALUES (?1, 0, datetime('now', 'localtime'));",
+                        [&](sqlite3_stmt* s) { bindText(s, 1, name); });
+    return ok ? (int) sqlite3_last_insert_rowid(db) : -1;
+}
+
+bool Database::setDownloadGroupBatch(int groupId, int batch) {
+    return run("UPDATE download_groups SET batch = ?1 WHERE id = ?2;", [&](sqlite3_stmt* s) {
+        sqlite3_bind_int(s, 1, batch);
+        sqlite3_bind_int(s, 2, groupId);
+    });
+}
+
+std::vector<Database::DownloadGroupRow> Database::getDownloadGroups() {
+    std::vector<DownloadGroupRow> rows;
+    each("SELECT id, name, batch FROM download_groups ORDER BY id;", {}, [&rows](sqlite3_stmt* s) {
+        rows.push_back({ sqlite3_column_int(s, 0), columnText(s, 1), sqlite3_column_int(s, 2) });
+    });
+    return rows;
+}
+
+int Database::addQueuedDownload(int groupId, const std::string& data) {
+    const bool ok = run("INSERT INTO download_queue (group_id, data, created_at) VALUES (?1, ?2, datetime('now', 'localtime'));",
+                        [&](sqlite3_stmt* s) {
+        sqlite3_bind_int(s, 1, groupId);
+        bindText(s, 2, data);
+    });
+    return ok ? (int) sqlite3_last_insert_rowid(db) : -1;
+}
+
+bool Database::removeQueuedDownload(int id) {
+    return run("DELETE FROM download_queue WHERE id = ?1;", [id](sqlite3_stmt* s) { sqlite3_bind_int(s, 1, id); });
+}
+
+std::vector<Database::QueuedDownloadRow> Database::getQueuedDownloads() {
+    std::vector<QueuedDownloadRow> rows;
+    each("SELECT id, group_id, data FROM download_queue ORDER BY id;", {}, [&rows](sqlite3_stmt* s) {
+        rows.push_back({ sqlite3_column_int(s, 0), sqlite3_column_int(s, 1), columnText(s, 2) });
+    });
+    return rows;
+}
+
+bool Database::removeFinishedDownloadGroups() {
+    return execute("DELETE FROM download_groups WHERE id NOT IN (SELECT group_id FROM download_queue);");
 }

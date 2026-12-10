@@ -242,7 +242,7 @@ static juce::Path unitIcon(const juce::String& name)
         flag.closeSubPath();
         p.addPath(flag);
     }
-    else if (name == "chevron-up" || name == "chevron-down")
+    else if (name == "chevron-up" || name == "chevron-down" || name == "chevron-left")
     {
         juce::Path c;
         c.startNewSubPath(0.24f, 0.62f);
@@ -251,6 +251,8 @@ static juce::Path unitIcon(const juce::String& name)
         p = stroke(c, 0.11f);
         if (name == "chevron-down")
             p.applyTransform(juce::AffineTransform::verticalFlip(1.0f));
+        else if (name == "chevron-left")
+            p.applyTransform(juce::AffineTransform::rotation(-juce::MathConstants<float>::halfPi, 0.5f, 0.5f));
     }
     else if (name == "close")
     {

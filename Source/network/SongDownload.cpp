@@ -88,6 +88,7 @@ juce::String problemKey(Problem problem) {
         case Problem::NoAudio:       return "no_audio";
         case Problem::Unsupported:   return "unsupported";
         case Problem::Live:          return "live";
+        case Problem::NoMatch:       return "no_match";
     }
     return "other";
 }
@@ -95,7 +96,7 @@ juce::String problemKey(Problem problem) {
 Problem problemFromKey(const juce::String& key) {
     for (auto p : { Problem::RateLimited, Problem::BotCheck, Problem::Unavailable, Problem::AgeRestricted,
                     Problem::Region, Problem::Network, Problem::Tools, Problem::Other,
-                    Problem::LoginRequired, Problem::NoAudio, Problem::Unsupported, Problem::Live })
+                    Problem::LoginRequired, Problem::NoAudio, Problem::Unsupported, Problem::Live, Problem::NoMatch })
         if (problemKey(p) == key) return p;
     return Problem::None;
 }
